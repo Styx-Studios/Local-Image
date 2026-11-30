@@ -2,7 +2,7 @@
 # moldura de foto polaroid com sol e montanhas) e gera icon.ico + icons/icon.png.
 Add-Type -AssemblyName System.Drawing
 
-$root = "C:\Dev\underworld-apps\local-image"
+$root = "C:\Dev\Styx-Studios\local-image"
 $size = 1024
 
 function New-Canvas([int]$s) {
