@@ -170,7 +170,7 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Local Image ${GITHUB_REF_NAME}" \
-            --notes "Visualizador de imagens 100% local e offline - export sempre re-encodado (EXIF nunca sobrevive)." \
+            --notes "100% local and offline image viewer - export is always re-encoded (EXIF never survives)." \
             dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt \
           || gh release upload "${GITHUB_REF_NAME}" --repo "$GITHUB_REPOSITORY" --clobber \
             dist/windows/* dist/linux/* dist/arch/* dist/SHA256SUMS.txt
