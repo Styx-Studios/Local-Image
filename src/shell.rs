@@ -1,5 +1,6 @@
 //! A casca da suíte no Image: os botões da barra de cima (engrenagem, tema, lupa), a janela de Configurações
-//! (idioma, tema e Sobre) e a paleta de comandos. Os comandos rodam o mesmo código dos atalhos do viewer.
+//! (idioma, tema, verificação de atualização ao abrir e Sobre) e a paleta de comandos. Os comandos rodam o
+//! mesmo código dos atalhos do viewer.
 
 use craft_icons::{Icon, ThemeMode};
 use craft_palette::Command;
@@ -15,7 +16,7 @@ fn shortcut_text(ctx: &egui::Context) -> String {
 }
 
 impl ImageApp {
-    /// Grava o config.json (idioma e tema).
+    /// Grava o config.json (idioma, tema e a verificação de atualização ao abrir).
     fn save_prefs(&self) {
         let _ = self.prefs.save_to(&self.config_file);
     }
@@ -55,7 +56,8 @@ impl ImageApp {
         }
     }
 
-    /// Configurações: idioma, tema e a seção Sobre (versão, repositório, atualizações).
+    /// Configurações: idioma, tema, a verificação de atualização ao abrir e a seção Sobre (versão,
+    /// repositório, atualizações).
     pub(crate) fn settings_modal(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -65,6 +67,7 @@ impl ImageApp {
         let language = self.prefs.language.clone();
         let mut new_language = language.clone();
         let mut mode = self.prefs.mode();
+        let mut check_updates_at_startup = self.prefs.check_updates_at_startup;
         let status = self.updater.status().clone();
         let resp = egui::Modal::new(egui::Id::unique("settings")).frame(modal_frame(ctx)).show(ctx, |ui| {
             begin_dialog(ui);
@@ -102,6 +105,12 @@ impl ImageApp {
                 });
                 ui.end_row();
             });
+            // Desligada, o check do arranque não roda; o botão "Check for Updates…" continua.
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Check for updates at startup"));
+                ui.checkbox(&mut check_updates_at_startup, "").labelled_by(label.id);
+            });
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
@@ -133,6 +142,10 @@ impl ImageApp {
         }
         if self.prefs.mode() != mode {
             self.set_mode(ctx, mode);
+        }
+        if self.prefs.check_updates_at_startup != check_updates_at_startup {
+            self.prefs.check_updates_at_startup = check_updates_at_startup;
+            self.save_prefs();
         }
         if check {
             self.updater.check_now(ctx);
