@@ -142,9 +142,9 @@ fn main() -> eframe::Result<()> {
             craft_desktop_theme::follow(&cc.egui_ctx);
             let opened_with_file = initial_file.is_some();
             let mut app = ImageApp::new(prefs, initial_file, opened_with_file, control, roots);
-            // Check de update no arranque: achou release nova, o prompt do
-            // updater abre sozinho (craft_update::dialog).
-            app.updater.check_at_start(&cc.egui_ctx);
+            // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
+            // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
+            app.check_updates_at_start(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -276,7 +276,8 @@ struct ImageApp {
     /// Verificação e instalação de atualização (craft_update): check no
     /// arranque/pedido, prompt egui próprio e self-update em thread própria.
     updater: craft_update::updater::Updater,
-    /// Janela de Configurações (idioma, tema, Sobre) — a engrenagem e a paleta abrem (`shell.rs`).
+    /// Janela de Configurações (idioma, tema, verificação de atualização ao abrir, Sobre) — a engrenagem e a
+    /// paleta abrem (`shell.rs`).
     settings_open: bool,
     /// Paleta de comandos da suíte (lupa e Ctrl+K).
     palette: craft_palette::Palette,
@@ -330,6 +331,20 @@ impl ImageApp {
             zoom_request: None,
             control,
             roots,
+        }
+    }
+
+    /// Se a verificação do arranque roda: a opção de Configurações, ligada por padrão.
+    fn wants_the_startup_update_check(prefs: &Prefs) -> bool {
+        prefs.check_updates_at_startup
+    }
+
+    /// A verificação de atualização do arranque: só quando a pessoa não a desligou em Configurações
+    /// (a manual continua lá). A decisão é uma função à parte porque chamá-la de verdade dispara uma
+    /// consulta de rede, que teste não faz.
+    fn check_updates_at_start(&mut self, ctx: &egui::Context) {
+        if Self::wants_the_startup_update_check(&self.prefs) {
+            self.updater.check_at_start(ctx);
         }
     }
 
