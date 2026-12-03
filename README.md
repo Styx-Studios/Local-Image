@@ -75,7 +75,7 @@ image decoder. HEIC is not read either.
 
 - Your photos never leave the computer. There is no upload or telemetry.
 - On start, and from Settings, the app asks GitHub for the newest release. It downloads and installs one only if you
-  accept, and there is no setting to turn the check off yet. The updater verifies the downloaded file against its
+  accept. "Check for updates at startup" in Settings turns the check on start off; the manual check stays. The updater verifies the downloaded file against its
   SHA-256 (GitHub's per-file digest or the release's `SHA256SUMS.txt`) and checks the suite's minisign signature
   when the asset has one; a missing or invalid signature is logged rather than blocking the update while older
   releases are still being signed.
