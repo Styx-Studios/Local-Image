@@ -76,9 +76,7 @@ image decoder. HEIC is not read either.
 - Your photos never leave the computer. There is no upload or telemetry.
 - On start, and from Settings, the app asks GitHub for the newest release. It downloads and installs one only if you
   accept. "Check for updates at startup" in Settings turns the check on start off; the manual check stays. The updater verifies the downloaded file against its
-  SHA-256 (GitHub's per-file digest or the release's `SHA256SUMS.txt`) and checks the suite's minisign signature
-  when the asset has one; a missing or invalid signature is logged rather than blocking the update while older
-  releases are still being signed.
+  SHA-256 (GitHub's per-file digest or the release's `SHA256SUMS.txt`) and refuses a file that doesn't match.
 - No AI: there is no assistant, model or key in this app.
 - TLS is pure Rust (rustls with RustCrypto, through the vendored
   [`libs/rustls-rustcrypto`](libs/rustls-rustcrypto/README.md)); no `ring`, `aws-lc` or OpenSSL is in the program
@@ -94,15 +92,9 @@ Windows 10/11 (x64): `.msi` per-machine installer or portable `.zip`. Linux (x86
 `.tar.gz` or Arch `.pkg.tar.zst`. All in
 [Releases](https://github.com/Styx-Studios/Local-Image/releases/latest). macOS is not published.
 
-Releases ship a `SHA256SUMS.txt`. The release workflow signs the files with
-[minisign](https://jedisct1.github.io/minisign/), the same key as every Local app, but if the signing key is not
-available to CI it publishes the release unsigned and only logs a warning. To check a file:
-
-```sh
-minisign -Vm <file> -P RWTqN+hTTCFbDCGCA1cEJRLp2FSluxIUiJfqdoAYwkwNNVH5MTYH8qSN
-```
-
-The public key is also in [packaging/minisign.pub](packaging/minisign.pub).
+Each release has a `SHA256SUMS.txt` with the SHA-256 of every file. To check a download, compare
+its hash with the file's line there (`sha256sum <file>` on Linux, `Get-FileHash <file>` in
+PowerShell). The in-app updater makes the same check and refuses a file that doesn't match.
 
 ## Where it comes from
 
