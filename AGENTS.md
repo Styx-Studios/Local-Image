@@ -1,69 +1,101 @@
 # AGENTS.md — LocalImage
 
-Visualizador de imagens 100% local e offline, parte da suíte Local do João.
-Rust puro + egui, app single-crate. Sem conta, sem telemetria, sem dependência de servidores de terceiros.
+100% local and offline image viewer, part of João's Local suite.
+Pure Rust + egui, single-crate app. No account, no telemetry, no dependency on third-party servers.
 
-## Regras
-- **Dependências:** toda dep que entra/sai/atualiza exige `Cargo.lock` commitado +
-  linha no inventário do repo `Styx-Studios/local-deps` (regra completa em
-  `local-deps/WORKFLOW.md`).
-- **Sem fontes git:** nenhuma dependência pode apontar para `git+` (o CI valida).
-  Tudo vem do crates.io (pinado pelo lock).
-- **Commits:** português, sem Co-Authored-By.
-- **Release:** tag `vX.Y.Z` via `release.sh`; fluxo, gate local e checklist no
-  `docs/git-protocol.md` do dev-notes.
-- **Disco:** no workspace do João vale a política de `target/` do dev-notes (`MEMORY.md` §4 — limpa o que
-  está frio ou feito, mantém durante iteração ativa); fora dele, `cargo clean` ao terminar. Builds pesados são do CI.
+## How work reaches `main` (common to every Local app)
 
-## Estrutura
-- `src/` — app single-crate (`src/pickers.rs`: seletor nativo async, molde do local-pdf;
-  também `src/i18n.rs`, `src/prefs.rs`, `src/theme.rs`, `src/shell.rs` e
+This repository is one of the Local apps. The suite-wide rules live in the maintainer's private
+`dev-notes` repository (`AGENTS.md`, `MEMORY.md`, `docs/git-protocol.md`, `docs/planos/padrao-craft.md`).
+**If you are an agent and that repository is not on this machine, stop and ask the maintainer before
+changing anything:** the rules below are the summary, not the whole.
+
+- **Never in the main checkout.** Work in a worktree `<root>/worktree-claude/<repo>-<topic>` on a
+  branch `claude/<topic>`, created from an up-to-date `origin/main`; push the branch. The main
+  checkout stays clean on `main`. Nothing is committed directly to `main`.
+- **Commits:** in Portuguese, one intent per commit, no `Co-Authored-By`. Everything published in the
+  repository (README, ROADMAP, docs, code comments, this file) is in English.
+- **Local gate before every push:** `cargo xtask ci` (format, clippy with `-D warnings`, build, unit
+  and kittest tests, the app's own checks, `cargo deny`, the `local-libs` mirror check). Never
+  `cargo fmt --all`: it reformats the vendored code in `libs/`. Changed `packaging/`? The gate still
+  runs: tests read the `.wxs`, `.desktop` and metainfo files.
+- **Release only through `release.sh`** (`Styx-Studios-Crates/scripts/release.sh <app> <branch> <X.Y.Z>`
+  in `dev-notes`): it merges the green branch, bumps the version, waits for CI on `main` and pushes
+  the tag; GitHub Actions builds and publishes. Never create a tag or a release by hand. Changes that
+  do not alter the binary (docs, this file, README, workflows, `deny.toml`) need no release: open a
+  pull request from the `claude/<topic>` branch, wait for green CI and merge it; no version bump, no tag.
+- **Delivery standard** for code and UI:
+  - a clean-context review of each unit before the next one;
+  - a test that fails without the change for every bug, and a test for every new function;
+    `cargo test` never reads or writes the user's real settings, files or AI connections;
+  - UI: a visual pass in light and dark, at the window's minimum width and at about 1100 px, using
+    mouse **and** keyboard;
+  - accessibility: every new or touched control has a name, the right role and works from the
+    keyboard (visible focus, Tab order, Enter/Space, Esc), with an automatic kittest check on the
+    AccessKit tree;
+  - docs that the change made false (README, ROADMAP, this file) fixed in the same change.
+- **Dependencies:** every added, removed or updated dependency needs the committed `Cargo.lock` and a
+  line in the `Styx-Studios/local-deps` inventory. No git dependencies.
+- **Shared code** (`craft-update`, `craft-mcp`, `craft-ai-ui`, `craft-icons`, `craft-palette` under
+  `libs/craft-libs/crates/`, the fonts under `assets/craft-fonts/`, and `libs/local-ai/` where the app
+  has it): these are mirrors of `Styx-Studios/local-libs` and `Styx-Studios/local-ai`. Change them at
+  the source and sync; `scripts/check-mirror.sh` fails otherwise.
+- **Secrets:** never read, copy or print keys, keystores, passphrases or `.env` files.
+
+## Rules
+- **No git sources:** no dependency may point to `git+` (CI checks it).
+  Everything comes from crates.io (pinned by the lock).
+- **Disk:** on the maintainer's workstation the `target/` policy of `dev-notes` (`MEMORY.md` §4) applies; elsewhere, `cargo clean` when done.
+
+## Structure
+- `src/` — single-crate app (`src/pickers.rs`: async native picker, modelled on local-pdf;
+  also `src/i18n.rs`, `src/prefs.rs`, `src/theme.rs`, `src/shell.rs` and
   `i18n/locales/<code>/*.tsv`)
-- Casca da suíte = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
-  (espelhos do local-libs)
-- `icons/` — ícones do app (master PNG 1024)
-- `assets/app-icon/hicolor/` — árvore de ícones commitada (gerada por `packaging/icons.sh`)
-- `packaging/windows/package.ps1` + `local-image.wxs` — MSI per-machine (WiX v5, Program
-  Files\Local Image) e portable zip
-- `packaging/linux/` — `package.sh` (AppImage + tar FHS + install.sh + deb/rpm),
+- Suite shell = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
+  (mirrors of local-libs)
+- `icons/` — app icons (1024 PNG master)
+- `assets/app-icon/hicolor/` — committed icon tree (generated by `packaging/icons.sh`)
+- `packaging/windows/package.ps1` + `local-image.wxs` — per-machine MSI (WiX v5, Program
+  Files\Local Image) and portable zip
+- `packaging/linux/` — `package.sh` (AppImage + FHS tar + install.sh + deb/rpm),
   `local-image.desktop`, `local-image.metainfo.xml.in`, `nfpm.yaml`, `postinst.sh`
-- `packaging/arch/PKGBUILD` — pacote Arch a partir do tarball FHS da release
+- `packaging/arch/PKGBUILD` — Arch package built from the release's FHS tarball
 
 ## Build
 ```
 cargo build --locked                       # debug
-cargo test --locked                        # testes
-cargo xtask ci                             # o gate local: o mesmo que o CI (fmt, clippy, build, testes, cargo-deny,
-                                           # espelhos do local-libs)
-cargo xtask version set X.Y.Z              # bump (Cargo.toml) + lock
-cargo xtask check                          # confere a versão do Cargo.toml
+cargo test --locked                        # tests
+cargo xtask ci                             # the local gate: the same as CI (fmt, clippy, build, tests, cargo-deny,
+                                           # local-libs mirrors)
+cargo xtask version set X.Y.Z              # bump (Cargo.toml + lock); release.sh runs it
+cargo xtask check                          # checks the Cargo.toml version
 ```
 
 
 ## Agent-native (MCP)
-Todo comando do app é alcançável por um agente. O servidor é `local-image mcp` (stdio), sobre o
-`craft-mcp` da suíte (`libs/craft-libs/crates/mcp`, fonte `local-libs` — espelho, não editar), com
-três ferramentas: `command_list` (o catálogo: id, rótulo, menu, `appOnly` e o schema dos parâmetros),
-`command_run` (um id com `params`) e `command_batch` (passos em ordem, com `"$N.path"` puxando o
-resultado de um passo anterior). Sem cliente MCP: `local-image commands [--search TEXT]` imprime o
-catálogo e `local-image run --script job.json` roda os mesmos passos. O catálogo é
-`src/automation/catalogue.rs` — os comandos da paleta mais `file.open` e `image.info`, que o app já
-tinha fora dela (o caminho do "Abrir com"/args e os números do rodapé). Nada de ação nova.
+Every app command is reachable by an agent. The server is `local-image mcp` (stdio), on top of the
+suite's `craft-mcp` (`libs/craft-libs/crates/mcp`, source `local-libs` — mirror, do not edit), with
+three tools: `command_list` (the catalogue: id, label, menu, `appOnly` and the parameter schema),
+`command_run` (one id with `params`) and `command_batch` (steps in order, with `"$N.path"` pulling the
+result of an earlier step). Without an MCP client: `local-image commands [--search TEXT]` prints the
+catalogue and `local-image run --script job.json` runs the same steps. The catalogue is
+`src/automation/catalogue.rs` — the palette commands plus `file.open` and `image.info`, which the app already
+had outside it (the "Open with"/args path and the footer numbers). No new actions.
 
-Os comandos são os mesmos no headless e na janela (`src/automation/session.rs`, uma implementação
-para os dois). O que precisa da janela (viewport, diálogos, updater, sair) diz `appOnly` e o
-servidor headless o recusa apontando o modo live.
+The commands are the same headless and in the window (`src/automation/session.rs`, one implementation
+for both). What needs the window (viewport, dialogs, updater, quit) says `appOnly` and the
+headless server refuses it, pointing to live mode.
 
-Modo live: `local-image --control PORT` abre o canal JSON em `127.0.0.1` e
-`local-image mcp --connect PORT` liga o MCP nele (porta nua = loopback; host que não é loopback é
-recusado antes de conectar). `--automation-read-root DIR`/`--automation-write-root DIR` (repetíveis,
-`--flag=DIR`) confinam os arquivos que os comandos leem e escrevem; uma espécie sem raiz não concede
-nada daquele acesso e, sem nenhuma flag, não há confinamento (o app do usuário). Com um app rodando,
-as flags vão para o app (`local-image --control PORT --automation-read-root DIR …`). As três vias
-têm teste em `tests/agent_native.rs`. O binário no Windows é subsistema GUI: `commands`/`run` devem
-ter a saída redirecionada (`> out.json`) ou vir de um cliente MCP, que já os canaliza.
+Live mode: `local-image --control PORT` opens the JSON channel on `127.0.0.1` and
+`local-image mcp --connect PORT` connects MCP to it (bare port = loopback; a host that is not loopback is
+refused before connecting). `--automation-read-root DIR`/`--automation-write-root DIR` (repeatable,
+`--flag=DIR`) confine the files the commands read and write; a kind without a root grants none
+of that access and, with no flag at all, there is no confinement (the user's app). With an app running,
+the flags go to the app (`local-image --control PORT --automation-read-root DIR …`). All three paths
+have tests in `tests/agent_native.rs`. On Windows the binary is a GUI-subsystem binary: `commands`/`run` must
+have their output redirected (`> out.json`) or come from an MCP client, which already pipes them.
 
-## Upstream e a pasta `<root>/storytold`
+## Upstream and the `<root>/storytold` folder
 
-Menções a `storytold/*` em código, docs e atribuições (NOTICE/ATTRIBUTION) são referência histórica e
-obrigação de licença — nada é lido dessa pasta em build, teste ou release.
+Mentions of `storytold/*` in code, docs and attributions (NOTICE/ATTRIBUTION) are historical reference and
+a license obligation — nothing is read from that folder in build, test or release.
