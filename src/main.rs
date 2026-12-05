@@ -130,7 +130,9 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Before the window exists: on Windows, DirectX 12 alone (see `craft_platform::graphics`).
+    craft_platform::graphics::configure(&mut options);
     eframe::run_native(
         APP_ID,
         options,
