@@ -503,3 +503,35 @@ fn the_footer_and_a_long_path_fit_the_narrow_window() {
     shot(&mut harness, "footer-long-340");
     assert_inside(&harness, "footer", NARROW);
 }
+
+/// O Tab chega em todo controle de cada tela e diálogo (o vazio, com imagem aberta, Configurações, EXIF e paleta).
+#[test]
+fn tab_reaches_every_control() {
+    type Setup = fn(&mut ImageApp);
+    let setups: [(&str, bool, Setup); 6] = [
+        ("empty", false, |_| {}),
+        ("with-image", true, |_| {}),
+        ("settings", true, |app| app.settings_open = true),
+        ("exif", true, |app| {
+            app.show_exif = true;
+            app.exif = Some(long_exif());
+        }),
+        ("exif-empty", true, |app| {
+            app.show_exif = true;
+            app.exif = Some(Vec::new());
+        }),
+        ("palette", true, |app| app.palette.open()),
+    ];
+    let mut problems = Vec::new();
+    for (name, with_image, setup) in setups {
+        let prefs = Prefs::new("en", ThemeMode::Dark);
+        let mut app = if with_image { app_with_image("reach", prefs) } else { app("reach", prefs) };
+        setup(&mut app);
+        let mut harness = harness_sized(app, 700.0, with_image);
+        harness.run_steps(4);
+        for finding in craft_a11y::not_reached_by_tab(&mut harness, &craft_a11y::Options::default()) {
+            problems.push(format!("{name}: {finding}"));
+        }
+    }
+    assert!(problems.is_empty(), "o Tab não chega em: {problems:#?}");
+}
