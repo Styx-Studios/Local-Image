@@ -2873,7 +2873,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "local-image"
-version = "0.6.11"
+version = "0.7.0"
 dependencies = [
  "craft-desktop-theme",
  "craft-i18n",
