@@ -88,6 +88,8 @@ pollster = "1.0"
 [dev-dependencies]
 # Testes de UI sem janela (egui_kittest): a barra, as Configurações e a paleta respondem a cliques e teclas.
 egui_kittest = { version = "0.37", default-features = false, features = ["wgpu"] }
+# Keyboard reach: Tab stops at every enabled input widget of each screen and dialog.
+craft-a11y = { path = "libs/craft-libs/crates/a11y" }
 
 [target.'cfg(windows)'.dependencies]
 # Abrir a página da release ("Download" do prompt do updater) — mesmo caminho
