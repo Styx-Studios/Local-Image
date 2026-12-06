@@ -57,6 +57,14 @@ What works, what is missing and what is out of scope is in the [roadmap](ROADMAP
 | `Ctrl+K` | command palette |
 | Click on the image | hide / show the interface |
 
+### Keyboard only and screen readers
+
+`Tab` and `Shift+Tab` walk every control of each screen and dialog, and `Space` or `Enter` activates the focused
+one; a test walks them on every change, so a control that Tab cannot reach fails the build. Controls announce a
+name and a role to screen readers through AccessKit (UI Automation on Windows, AT-SPI on Linux). Zooming with
+the wheel and panning by dragging still need a pointer. We have not yet run the app end to end with NVDA,
+Narrator or Orca: if something reads wrong or cannot be reached, please open an issue.
+
 ## What it opens and writes
 
 Images: PNG, JPEG (`.jpg`, `.jpeg`), WebP, GIF, BMP, TIFF (`.tif`, `.tiff`), ICO and JPEG XL (`.jxl`).
