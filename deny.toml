@@ -30,8 +30,6 @@ allow = [
     "Unlicense",
     # libfuzzer-sys (dev-graph de rav1e/image): licença de NCSA, estilo BSD.
     "NCSA",
-    # libbz2-rs-sys (via zip): licença historicamente usada pelo bzip2, estilo BSD.
-    "bzip2-1.0.6",
     # webpki-roots (via ureq/autoupdate): bundle de CAs — dados, CDLA-Permissive-2.0.
     "CDLA-Permissive-2.0",
 ]
@@ -46,12 +44,6 @@ ignore = true
 crate = "epaint_default_fonts"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 # <<< common
-
-# MPL-2.0 é copyleft só no nível de arquivo e o option-ext (via keyring/secret-service) entra sem
-# modificação; nada do app é derivado dele. Exceção só para esta crate, não entra no allow geral.
-[[licenses.exceptions]]
-crate = "option-ext"
-allow = ["MPL-2.0"]
 
 
 # >>> common (template)
