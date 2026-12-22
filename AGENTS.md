@@ -89,14 +89,53 @@ The commands are the same headless and in the window (`src/automation/session.rs
 for both). What needs the window (viewport, dialogs, updater, quit) says `appOnly` and the
 headless server refuses it, pointing to live mode.
 
-Live mode: `local-image --control PORT` opens the JSON channel on `127.0.0.1` and
+Live mode: `local-image --control PORT` (1 to 65535) opens the JSON channel on `127.0.0.1` and
 `local-image mcp --connect PORT` connects MCP to it (bare port = loopback; a host that is not loopback is
-refused before connecting). `--automation-read-root DIR`/`--automation-write-root DIR` (repeatable,
+refused before connecting). The channel is authenticated with the suite's `craft_mcp::control_auth`
+(`src/automation/control.rs`; the rules are the README of `libs/craft-libs/crates/mcp`):
+
+- **Handshake.** The first line of every connection must be `{"id":…,"method":"auth","params":{"token":"…"}}`.
+  A wrong or missing token, or no line within 10 s, is answered `authentication required` and closed before any
+  line it sent runs. Two refusals say `busy` instead: a connection still waiting when the gate needs its place
+  (16 waiting at once; the oldest gives way), and a ninth authenticated connection (8 are served at once).
+- **The token.** `--control-token TOKEN` (at least 16 bytes of UTF-8), else `LOCALIMAGE_CONTROL_TOKEN`, else a
+  random one written to `control-PORT.token` for the port the listener really has, in `%USERPROFILE%\.localimage`
+  on Windows (the profile's ACL: the user, the administrators and `SYSTEM` can read it) or
+  `$XDG_RUNTIME_DIR/localimage` / `~/.cache/localimage` elsewhere (0600 in a 0700 folder). The channel name is
+  `localimage` (`control::CHANNEL`). When no token can be set up (an invalid variable, no user folder, a folder
+  that is a link) the app does not start, as with a taken port; the reason goes to stderr.
+- **The variable never reaches a child.** The window takes `LOCALIMAGE_CONTROL_TOKEN` out of its own environment
+  as the first statement of `main` (`control::take_token_variable`, before any thread exists), so the system's
+  opener (`ShellExecuteW`, `xdg-open`, which also gets `env_remove`), the updater's helper and the file picker
+  never inherit it. The command line (`mcp`, `run`, `commands`) keeps it: `mcp --connect` reads it.
+- **The file's life.** The `Control` (in `ImageApp`) owns the `ServerToken` and the gate's `AcceptLoop`; the main
+  thread drops it when the window closes, which stops the channel and removes the file. Nothing removes it when
+  the process is killed, the session ends under it, or a panic aborts the release build (`panic = "abort"`): the
+  file then stays until the next run on the same port replaces it (or, with a chosen token, removes it).
+  Nothing calls `std::process::exit` after the channel opens; an exit path added there must drop the `Control`
+  first.
+- **Idle connections.** An authenticated connection that sends nothing for 600 s is closed by the app without a
+  word; `Remote` (the `mcp` bridge) notices and reconnects, with the token, at its next call.
+- **The client.** `mcp --connect PORT` sends `--control-token TOKEN`, else the token in `--control-token-file FILE`,
+  else `LOCALIMAGE_CONTROL_TOKEN`, else the file the app generated for that port, so an agent of the same user
+  needs no flag when the app's token was generated (a token chosen with the flag or the variable writes no file:
+  the client then needs it too). The token flags need `--connect`. `mcp` without `--connect` drives the app at
+  127.0.0.1:7979 only when this app's generated file for that port is there, sending only that file's token, and
+  otherwise runs headless, with the reason on stderr (`local-image: headless (…)`); "start the app with
+  `--control PORT`" is said only when nothing listens at a port given with `--connect`.
+- **Tests** never touch the real profile, variable or port 7979: `craft_mcp::control_auth::testing::TestTokenDir`
+  (dev-dependency feature `testing`) for the server's token, the client's lookup, `mcp`'s decision
+  (`TestTokenDir::reach_app`, with a free port as the default one) and the isolated child in
+  `tests/agent_native.rs`; the gate's limits are short in tests. The window's own binary is not started with
+  `--control` by any test: it opens the window (that check belongs to the pass in a window).
+
+`--automation-read-root DIR`/`--automation-write-root DIR` (repeatable,
 `--flag=DIR`) confine the files the commands read and write; a kind without a root grants none
 of that access and, with no flag at all, there is no confinement (the user's app). With an app running,
 the flags go to the app (`local-image --control PORT --automation-read-root DIR …`). All three paths
 have tests in `tests/agent_native.rs`. On Windows the binary is a GUI-subsystem binary: `commands`/`run` must
-have their output redirected (`> out.json`) or come from an MCP client, which already pipes them.
+have their output redirected (`> out.json`) or come from an MCP client, which already pipes them; the same goes
+for the control channel's messages on stderr (a token that cannot be set up is not shown in a window).
 
 ## Upstream and the `<root>/storytold` folder
 

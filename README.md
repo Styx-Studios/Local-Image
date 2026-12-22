@@ -36,7 +36,11 @@
   the window starts with the interface hidden, at the image's size when it fits and never smaller than the minimum
   window; a click reveals the interface, and the status line then shows the image's dimensions and file size.
 - The same commands are exposed to scripts and agents: `local-image mcp` (or `commands` / `run --script`) in a
-  headless run, and a live channel with `--control` for the commands that need the window ([AGENTS.md](AGENTS.md)).
+  headless run, and a live channel with `--control` for the commands that need the window. The live channel listens
+  on loopback only and runs nothing for a connection that does not first send its token. When the app generated
+  its token (no `--control-token`, no `LOCALIMAGE_CONTROL_TOKEN`), `local-image mcp --connect PORT` reads it from
+  the file the app wrote for that port, so the same user on the same machine passes nothing by hand. A connection
+  left idle for 10 minutes is closed; the bridge reconnects at its next call ([AGENTS.md](AGENTS.md)).
 
 What works, what is missing and what is out of scope is in the [roadmap](ROADMAP.md).
 

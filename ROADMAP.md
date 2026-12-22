@@ -13,7 +13,8 @@ list what changed in each version; this file carries no dates and no promises.
 - Exports a re-encoded copy without any metadata, next to the original, with the rotation applied.
 - Hands videos to the system player instead of decoding them.
 - Command palette, language and theme settings, and an update check.
-- The same commands over MCP, a live control channel and the command line.
+- The same commands over MCP, a live control channel and the command line. The live channel is loopback only and
+  answers only connections that send its token first.
 
 ## Deliberately out of scope
 
@@ -38,3 +39,6 @@ list what changed in each version; this file carries no dates and no promises.
 - The EXIF panel shows a fixed set of camera fields and does not show GPS or arbitrary tags.
 - A JPEG export has no alpha channel; PNG keeps it.
 - The app remembers the language and the theme, not the last folder, the window size or its position.
+- The control channel's generated token file stays behind when the app is killed or crashes; the next run on the
+  same port replaces it. A token that cannot be set up stops `--control` with a message on stderr, which the
+  Windows build (a GUI program) does not show.
