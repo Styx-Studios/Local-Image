@@ -104,10 +104,13 @@ refused before connecting). The channel is authenticated with the suite's `craft
   `$XDG_RUNTIME_DIR/localimage` / `~/.cache/localimage` elsewhere (0600 in a 0700 folder). The channel name is
   `localimage` (`control::CHANNEL`). When no token can be set up (an invalid variable, no user folder, a folder
   that is a link) the app does not start, as with a taken port; the reason goes to stderr.
-- **The variable never reaches a child.** The window takes `LOCALIMAGE_CONTROL_TOKEN` out of its own environment
-  as the first statement of `main` (`control::take_token_variable`, before any thread exists), so the system's
-  opener (`ShellExecuteW`, `xdg-open`, which also gets `env_remove`), the updater's helper and the file picker
-  never inherit it. The command line (`mcp`, `run`, `commands`) keeps it: `mcp --connect` reads it.
+- **The variable never reaches a child.** `main` takes `LOCALIMAGE_CONTROL_TOKEN` out of its own environment as
+  its first statement, in every mode (`var_os` and `remove_var`, before any thread exists), and hands the value
+  over: to the window's channel (`ServerToken::establish_with_variable`) and to `mcp`
+  (`reach_app_with_variable`). The system's opener (`ShellExecuteW`, `xdg-open`, which also gets `env_remove`),
+  the updater's helper and the file picker never inherit it. An invalid value is an error only where the suite's
+  lib says so: with `--control` and no `--control-token`, and in `mcp` (with or without `--connect`). On Linux the
+  process's initial environment stays readable in `/proc/PID/environ` by the same user.
 - **The file's life.** The `Control` (in `ImageApp`) owns the `ServerToken` and the gate's `AcceptLoop`; the main
   thread drops it when the window closes, which stops the channel and removes the file. Nothing removes it when
   the process is killed, the session ends under it, or a panic aborts the release build (`panic = "abort"`): the
@@ -120,14 +123,25 @@ refused before connecting). The channel is authenticated with the suite's `craft
   else `LOCALIMAGE_CONTROL_TOKEN`, else the file the app generated for that port, so an agent of the same user
   needs no flag when the app's token was generated (a token chosen with the flag or the variable writes no file:
   the client then needs it too). The token flags need `--connect`. `mcp` without `--connect` drives the app at
-  127.0.0.1:7979 only when this app's generated file for that port is there, sending only that file's token, and
-  otherwise runs headless, with the reason on stderr (`local-image: headless (…)`); "start the app with
+  127.0.0.1:7979 only when this app's generated file for that port is there, sending only that file's token.
+  Otherwise it runs headless, with the reason on stderr (`local-image: headless (…)`): no such file, nothing
+  listening there, or something there that is not this app's channel. It is an error instead when the variable
+  is not a token, the file cannot be read, or the app is busy (or takes the token and closes without a word).
+  Every `mcp` error goes to stderr: stdout is the client's JSON-RPC channel. "start the app with
   `--control PORT`" is said only when nothing listens at a port given with `--connect`.
+- **Gate events** (`on_event`) run on the gate's threads, the accepting one included: the callback only
+  `try_send`s the two worth saying (a failing listener, no thread for a connection) to a bounded channel, and a
+  `control-log` thread writes them, so a full stderr pipe never blocks the accept loop (nor the window's close,
+  which waits for it). After the channel opens, every message uses `let _ = writeln!(stderr)`, never
+  `eprintln!`, which panics on a failed write (an abort in the release build, leaving the token file).
 - **Tests** never touch the real profile, variable or port 7979: `craft_mcp::control_auth::testing::TestTokenDir`
   (dev-dependency feature `testing`) for the server's token, the client's lookup, `mcp`'s decision
   (`TestTokenDir::reach_app`, with a free port as the default one) and the isolated child in
-  `tests/agent_native.rs`; the gate's limits are short in tests. The window's own binary is not started with
-  `--control` by any test: it opens the window (that check belongs to the pass in a window).
+  `tests/agent_native.rs`, whose `binary()` is always isolated; the gate's limits are short in tests. The window's
+  own binary is started with `--control` only on the two paths that end before the window (an invalid variable;
+  `--control-token` on a port the test holds, which shows the flag is taken before the variable is looked at),
+  each under a deadline that kills it if it goes on. A channel that opens leads to the window, so the binary's
+  open channel is left to the pass in a window.
 
 `--automation-read-root DIR`/`--automation-write-root DIR` (repeatable,
 `--flag=DIR`) confine the files the commands read and write; a kind without a root grants none
