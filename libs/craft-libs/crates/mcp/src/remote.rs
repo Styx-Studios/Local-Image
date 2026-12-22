@@ -17,8 +17,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::control_auth::{ClientAuth, Dial, TokenSource, authenticated_connection, loopback_candidates};
+use crate::control_auth::{ClientAuth, ConnectError, Dial, TokenSource, authenticated_connection, connect_failure, loopback_candidates};
 use crate::jsonrpc::read_line_capped;
+
+mod reach;
+
+#[cfg(test)]
+pub(crate) use reach::reach_app_probing;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use reach::reach_app_in;
+pub use reach::{PROBE_HANDSHAKE_TIMEOUT, Target, reach_app};
 
 /// The control port the apps use when given none.
 pub const DEFAULT_PORT: u16 = 7979;
@@ -34,7 +42,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 /// How long a reply may take. The apps answer within 60 s (their own timeout); leave headroom.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long an app has to answer the token.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address `--connect` names: `PORT` (loopback), `HOST:PORT`, or `localhost:PORT`. Anything
 /// that isn't a loopback host is refused: this channel is a local one.
@@ -68,17 +76,19 @@ pub fn normalize_addr(raw: &str) -> Result<String, String> {
 /// loopback addresses are tried (for a host name, its IPv4 ones); a failed connection moves on to
 /// the next address, and the token is written on one connection only: a refused or failed
 /// handshake ends the attempt.
-fn connect_with_token(addr: &str, auth: &ClientAuth) -> std::io::Result<(BufReader<TcpStream>, TcpStream)> {
+fn connect_with_token(addr: &str, auth: &ClientAuth) -> Result<(BufReader<TcpStream>, TcpStream), ConnectError> {
     let port = addr
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{addr}: no port")))?;
-    let token = auth.source.token_for_port(port).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+        .ok_or_else(|| ConnectError::Address(format!("{addr}: no port")))?;
+    let token = auth.source.find_token(port)?;
+    let candidates = loopback_candidates(addr).map_err(|e| ConnectError::Address(e.to_string()))?;
     let dial = Dial { connect_timeout: CONNECT_TIMEOUT, handshake_timeout: auth.handshake_timeout, reply_timeout: REPLY_TIMEOUT };
-    authenticated_connection(addr, loopback_candidates(addr)?, &token, dial)
+    authenticated_connection(addr, candidates, &token, dial)
 }
 
-/// A running app, reached through its loopback control port.
+/// A running app, reached through its loopback control port. `Debug` never shows a token.
+#[derive(Debug)]
 pub struct Remote {
     addr: String,
     /// The token sent first on every connection, for an app whose channel requires one.
@@ -112,45 +122,63 @@ impl Remote {
         Self { auth: Some(ClientAuth { source, handshake_timeout: HANDSHAKE_TIMEOUT }), ..Self::lazy(addr) }
     }
 
-    /// [`Remote::lazy_authenticated`], connecting (and authenticating) now.
-    pub fn connect_authenticated(addr: &str, source: TokenSource) -> std::io::Result<Self> {
+    /// [`Remote::lazy_authenticated`], connecting (and authenticating) now. The error says why, in
+    /// a way the caller can act on ([`ConnectError::nobody_listening`]).
+    pub fn connect_authenticated(addr: &str, source: TokenSource) -> Result<Self, ConnectError> {
         let mut r = Self::lazy_authenticated(addr, source);
         r.reconnect()?;
         Ok(r)
+    }
+
+    /// How long the app has to answer the token on every connection (default 30 s). No effect on a
+    /// bridge without a token.
+    pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
+        if let Some(auth) = &mut self.auth {
+            auth.handshake_timeout = timeout;
+        }
+        self
+    }
+
+    /// How long the app has to answer the token (`None`: a bridge without a token).
+    #[cfg(test)]
+    pub(crate) fn handshake_timeout(&self) -> Option<Duration> {
+        self.auth.as_ref().map(|auth| auth.handshake_timeout)
     }
 
     pub fn addr(&self) -> &str {
         &self.addr
     }
 
-    fn reconnect(&mut self) -> std::io::Result<()> {
+    fn reconnect(&mut self) -> Result<(), ConnectError> {
         self.conn = None;
         if let Some(auth) = &self.auth {
             let conn = connect_with_token(&self.addr, auth)?;
             self.conn = Some(conn);
             return Ok(());
         }
-        let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
-        for sa in self.addr.to_socket_addrs()? {
+        let addrs = self.addr.to_socket_addrs().map_err(|e| ConnectError::Address(format!("cannot resolve {}: {e}", self.addr)))?;
+        let mut last = None;
+        for sa in addrs {
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    s.set_read_timeout(Some(REPLY_TIMEOUT)).ok();
-                    let read = s.try_clone()?;
+                    let read = s.try_clone().map_err(ConnectError::Io)?;
+                    // On the handle the reader reads (Windows: not shared by a `try_clone` pair).
+                    read.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(ConnectError::Io)?;
                     self.conn = Some((BufReader::new(read), s));
                     return Ok(());
                 }
-                Err(e) => last = e,
+                Err(e) => last = Some(e),
             }
         }
-        Err(last)
+        Err(last.map_or_else(|| ConnectError::Address(format!("cannot resolve {}", self.addr)), connect_failure))
     }
 
-    fn prepare_connection(&mut self) -> std::io::Result<()> {
+    fn prepare_connection(&mut self) -> Result<(), ConnectError> {
         if let Some((_, stream)) = self.conn.as_ref() {
-            stream.set_nonblocking(true)?;
+            stream.set_nonblocking(true).map_err(ConnectError::Io)?;
             let probe = stream.peek(&mut [0]);
-            stream.set_nonblocking(false)?;
+            stream.set_nonblocking(false).map_err(ConnectError::Io)?;
             match probe {
                 // Closed by the app, or holding bytes nobody asked for (an app that explains why it
                 // closes): either way no reply to the next request can be read from it.
