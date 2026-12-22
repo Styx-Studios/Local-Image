@@ -223,3 +223,41 @@ fn the_command_line_is_told_from_the_window() {
         assert!(!is_command_line(first), "{first:?}");
     }
 }
+
+/// The hint to start the app is for the one case where nothing listens at the port given; a live
+/// app that refuses, is busy, or whose token is nowhere to be found gets no such hint.
+#[test]
+fn start_the_app_is_said_only_when_nothing_listens() {
+    const HINT: &str = "start the app with `local-image --control PORT`";
+    let tmp = TestTokenDir::new("cli-hint").expect("temp folder");
+    let unused = Silent::new();
+    let refused = |v: &[&str]| choose(&tmp, &unused.addr(), v).err().unwrap_or_else(|| panic!("{v:?} must fail"));
+
+    // A port nothing listens on.
+    let closed = TcpListener::bind("127.0.0.1:0").expect("a free port").local_addr().expect("local addr").port().to_string();
+    let nobody = refused(&["--connect", &closed, "--control-token", "a-token-the-user-chose-0123456789"]);
+    assert!(nobody.contains(HINT), "{nobody}");
+
+    // A live channel whose token is in another folder: no token for the client.
+    let limits = AuthLimits { timeout: Duration::from_secs(2), refused_grace: Duration::from_millis(50), ..AuthLimits::default() };
+    let control = Control::start_with(0, limits, |listener| tmp.establish(listener, None)).expect("a free port");
+    let port = control.port().to_string();
+    let no_token = refused(&["--connect", &port]);
+    assert!(no_token.contains("no control token") && !no_token.contains(HINT), "{no_token}");
+    // The wrong token.
+    let wrong = refused(&["--connect", &port, "--control-token", "not-the-token-of-this-run-0123456789"]);
+    assert!(wrong.contains("refused") && !wrong.contains(HINT), "{wrong}");
+    // Busy: every authenticated place taken.
+    let file = tmp.tokens().file_for_port(control.port());
+    let file = file.to_string_lossy().to_string();
+    let held: Vec<craft_mcp::remote::Remote> = (0..limits.max_authenticated)
+        .map(|n| {
+            craft_mcp::remote::Remote::connect_authenticated(&format!("127.0.0.1:{port}"), TestTokenDir::lookup(&name(), tmp.tokens()))
+                .unwrap_or_else(|e| panic!("connection {n}: {e}"))
+        })
+        .collect();
+    let busy = refused(&["--connect", &port, "--control-token-file", &file]);
+    assert!(busy.contains("busy") && !busy.contains(HINT), "{busy}");
+    drop(held);
+    assert!(!unused.dialed());
+}

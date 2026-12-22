@@ -25,8 +25,12 @@ fn folder(tag: &str) -> TestTokenDir {
     dir
 }
 
-fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_local-image"))
+/// The app's own binary, run as a user whose folders are inside `tmp` and without
+/// `LOCALIMAGE_CONTROL_TOKEN`: no test runs it with the user's real profile or variable.
+fn binary(tmp: &TestTokenDir) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-image"));
+    tmp.isolate(&mut cmd, &channel());
+    cmd
 }
 
 fn channel() -> ChannelName {
@@ -38,7 +42,7 @@ fn channel() -> ChannelName {
 fn the_stdio_server_lists_the_tools_and_opens_a_folder() {
     let tmp = folder("stdio");
     let dir = tmp.path();
-    let mut child = binary().args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the app starts");
+    let mut child = binary(&tmp).args(["mcp", "--headless"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the app starts");
     let mut stdin = child.stdin.take().expect("stdin");
     writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).expect("write");
     writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).expect("write");
@@ -73,7 +77,7 @@ fn a_script_runs_steps_and_shares_results_by_reference() {
         {"id": "view.rotate_right"},
     ]);
     std::fs::write(&script, steps.to_string()).expect("the script");
-    let output = binary().args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
+    let output = binary(&tmp).args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout).lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     assert_eq!(lines.len(), 3, "one line per step: {}", String::from_utf8_lossy(&output.stdout));
@@ -83,7 +87,7 @@ fn a_script_runs_steps_and_shares_results_by_reference() {
     // A step that fails stops the script, named by its index.
     std::fs::write(&script, json!([{"id": "file.open", "params": {"path": dir.join("nope.png").to_string_lossy()}}]).to_string())
         .expect("the script");
-    let failed = binary().args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
+    let failed = binary(&tmp).args(["run", "--script", script.to_string_lossy().as_ref()]).output().expect("the app runs");
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stdout).contains("local-image: step 0 (file.open)"), "{}", String::from_utf8_lossy(&failed.stdout));
 }
@@ -157,8 +161,8 @@ fn loopback() -> TcpListener {
 /// Run `mcp` with `args` as a user whose folders are inside `tmp`, send one `command_run` of
 /// `view.next`, and return its stdout and stderr.
 fn bridge(tmp: &TestTokenDir, args: &[&str]) -> (String, String) {
-    let mut cmd = binary();
-    tmp.isolate(&mut cmd, &channel()).arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut cmd = binary(tmp);
+    cmd.arg("mcp").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("the app starts");
     let mut stdin = child.stdin.take().expect("stdin");
     // The bridge may refuse before it reads anything: a closed pipe is then not this test's error.
@@ -217,7 +221,7 @@ fn connect_with_a_wrong_token_runs_nothing() {
     let app = StandIn::start(loopback(), Token::generate().expect("a token"));
     let wrong = "not-the-token-of-this-app-0123456789";
     let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string(), "--control-token", wrong]);
-    assert!(stdout.contains("refused the control token"), "{stdout} {stderr}");
+    assert!(stderr.contains("refused the control token") && stdout.is_empty(), "errors go to stderr, never the JSON-RPC stdout: {stdout} {stderr}");
     assert!(!stdout.contains(wrong) && !stderr.contains(wrong), "the token is never printed: {stdout} {stderr}");
     let (handshakes, methods) = app.seen(|s| !s.handshakes.is_empty());
     assert_eq!(handshakes, [HandshakeOutcome::Refused]);
@@ -231,7 +235,8 @@ fn connect_without_a_token_never_connects() {
     let tmp = TestTokenDir::new("none").expect("temp folder");
     let app = StandIn::start(loopback(), Token::generate().expect("a token"));
     let (stdout, stderr) = bridge(&tmp, &["--connect", &app.port.to_string()]);
-    assert!(stdout.contains("LOCALIMAGE_CONTROL_TOKEN") && stdout.contains(&format!("control-{}.token", app.port)), "{stdout} {stderr}");
+    assert!(stderr.contains("LOCALIMAGE_CONTROL_TOKEN") && stderr.contains(&format!("control-{}.token", app.port)), "{stdout} {stderr}");
+    assert!(stdout.is_empty(), "nothing but JSON-RPC on stdout: {stdout}");
     // Had it dialed, the gate would have ended a handshake (at least `Closed`) by now.
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(app.seen(|_| true), (vec![], vec![]));
@@ -244,19 +249,84 @@ fn connect_without_a_token_never_connects() {
 fn the_token_flags_are_checked() {
     let tmp = TestTokenDir::new("flags").expect("temp folder");
     let short = "short-token";
-    let (stdout, _) = bridge(&tmp, &["--connect", "1", "--control-token", short]);
-    assert!(stdout.contains("--control-token") && stdout.contains("at least 16 bytes") && !stdout.contains(short), "{stdout}");
+    let (stdout, stderr) = bridge(&tmp, &["--connect", "1", "--control-token", short]);
+    assert!(stderr.contains("--control-token") && stderr.contains("at least 16 bytes") && !stderr.contains(short), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
     let chosen = "a-token-the-user-chose-0123456789";
-    let (stdout, _) = bridge(&tmp, &["--headless", "--control-token", chosen]);
-    assert!(stdout.contains("--connect") && !stdout.contains(chosen), "{stdout}");
-    let (stdout, _) = bridge(&tmp, &["--control-token", chosen]);
-    assert!(stdout.contains("need --connect PORT") && !stdout.contains(chosen), "{stdout}");
+    let (stdout, stderr) = bridge(&tmp, &["--headless", "--control-token", chosen]);
+    assert!(stderr.contains("--connect") && !stderr.contains(chosen) && stdout.is_empty(), "{stdout} {stderr}");
+    let (stdout, stderr) = bridge(&tmp, &["--control-token", chosen]);
+    assert!(stderr.contains("need --connect PORT") && !stderr.contains(chosen) && stdout.is_empty(), "{stdout} {stderr}");
 }
 
-/// A host that isn't loopback never gets a connection.
+/// A host that isn't loopback never gets a connection; the error goes to stderr, and stdout (the
+/// MCP client's JSON-RPC channel) stays empty.
 #[test]
 fn connect_refuses_a_host_that_is_not_loopback() {
-    let output = binary().args(["mcp", "--connect", "192.168.1.5:7979"]).stdin(Stdio::null()).output().expect("the app runs");
+    let tmp = TestTokenDir::new("not-loopback").expect("temp folder");
+    let output = binary(&tmp).args(["mcp", "--connect", "192.168.1.5:7979"]).stdin(Stdio::null()).output().expect("the app runs");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("the control channel is loopback only"), "{}", String::from_utf8_lossy(&output.stdout));
+    let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    assert!(stderr.contains("the control channel is loopback only") && stdout.is_empty(), "{stdout} {stderr}");
+}
+
+/// Run the window's binary on a path that must end before any window opens, and kill it if it
+/// is still running after `within` (a regression that reached the window fails here, and the
+/// window does not stay open).
+fn exits_before_the_window(cmd: &mut Command, within: Duration) -> std::process::Output {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the app starts");
+    let deadline = Instant::now() + within;
+    loop {
+        if child.try_wait().expect("the app's status").is_some() {
+            return child.wait_with_output().expect("the app's output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the app was still running after {within:?}: it went on towards the window");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A free port now (the listener is let go).
+fn free_port() -> u16 {
+    loopback().local_addr().expect("local addr").port()
+}
+
+/// An invalid `LOCALIMAGE_CONTROL_TOKEN` with `--control` stops the app before the window: exit 1,
+/// the variable named, its value never repeated.
+#[test]
+fn an_invalid_token_variable_stops_the_control_channel_before_the_window() {
+    let tmp = TestTokenDir::new("bad-variable").expect("temp folder");
+    let bad = "short-value";
+    let port = free_port().to_string();
+    let output = exits_before_the_window(binary(&tmp).env("LOCALIMAGE_CONTROL_TOKEN", bad).args(["--control", &port]), Duration::from_secs(20));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("LOCALIMAGE_CONTROL_TOKEN") && !stderr.contains(bad), "{stderr}");
+    assert!(stderr.contains("control token") && stderr.contains("stays closed"), "{stderr}");
+}
+
+/// With `--control-token`, an invalid variable is not looked at: on a port the test holds, the app
+/// stops at the port (`cannot listen`), not at the variable.
+#[test]
+fn the_token_flag_is_used_before_an_invalid_variable_is_looked_at() {
+    let tmp = TestTokenDir::new("flag-wins").expect("temp folder");
+    let held = loopback();
+    let port = held.local_addr().expect("local addr").port().to_string();
+    let output = exits_before_the_window(
+        binary(&tmp).env("LOCALIMAGE_CONTROL_TOKEN", "short-value").args([
+            "--control",
+            &port,
+            "--control-token",
+            "a-token-the-test-chose-0123456789",
+        ]),
+        Duration::from_secs(20),
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot listen on 127.0.0.1") && !stderr.contains("LOCALIMAGE_CONTROL_TOKEN"), "{stderr}");
+    assert!(!stderr.contains("a-token-the-test-chose") && !stderr.contains("short-value"), "{stderr}");
+    drop(held);
 }

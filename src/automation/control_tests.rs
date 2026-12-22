@@ -237,8 +237,8 @@ fn the_port_is_loopback_only_and_taken_ports_are_reported() {
     assert!(control.token_file().is_some_and(Path::is_file));
 }
 
-/// Eight authenticated connections at once: the ninth, with the right token, is told why in words
-/// and nothing it would send runs.
+/// Eight authenticated connections at once: the ninth, with the right token and a request in the
+/// same write, gets only the `busy` line, in words, and its request never reaches the window.
 #[test]
 fn the_ninth_authenticated_connection_is_refused_and_runs_nothing() {
     let tmp = TestTokenDir::new("ninth").expect("temp folder");
@@ -247,9 +247,12 @@ fn the_ninth_authenticated_connection_is_refused_and_runs_nothing() {
     assert_eq!(max, 8, "the window serves eight at once");
     let held: Vec<Remote> =
         (0..max).map(|n| Remote::connect_authenticated(&addr(&control), lookup_in(&tmp)).unwrap_or_else(|e| panic!("connection {n}: {e}"))).collect();
-    let ninth = Remote::connect_authenticated(&addr(&control), lookup_in(&tmp)).expect_err("the ninth is refused");
-    assert!(matches!(ninth, ConnectError::Busy(_)), "{ninth}");
-    assert!(ninth.to_string().contains(BUSY_CONNECTIONS), "a reason a person can read: {ninth}");
+    let token = tmp.tokens().read_port(control.port()).expect("the token file");
+    let mut ninth = TcpStream::connect(("127.0.0.1", control.port())).expect("connect");
+    let auth = json!({"id": 1, "method": "auth", "params": {"token": token.as_str()}});
+    ninth.write_all(format!("{auth}\n{RUN}\n").as_bytes()).expect("write");
+    let replies = read_until_closed(&ninth);
+    assert_eq!(replies.lines().collect::<Vec<_>>(), [json!({"ok": false, "error": BUSY_CONNECTIONS}).to_string()]);
     assert_eq!(calls_while_pumping(&mut control, Duration::from_millis(300)), Vec::<String>::new());
     // A place freed is a place taken again.
     drop(held);
