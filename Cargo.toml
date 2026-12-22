@@ -91,6 +91,9 @@ pollster = "1.0"
 egui_kittest = { version = "0.37", default-features = false, features = ["wgpu"] }
 # Keyboard reach: Tab stops at every enabled input widget of each screen and dialog.
 craft-a11y = { path = "libs/craft-libs/crates/a11y" }
+# The control channel's test support (`control_auth::testing`): temporary token folders and an
+# isolated child, so no test reads the user's profile, `LOCALIMAGE_CONTROL_TOKEN` or port 7979.
+craft-mcp = { path = "libs/craft-libs/crates/mcp", features = ["testing"] }
 
 [target.'cfg(windows)'.dependencies]
 # Abrir a página da release ("Download" do prompt do updater) — mesmo caminho
