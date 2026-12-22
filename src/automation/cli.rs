@@ -9,10 +9,12 @@ use std::io::Write;
 use std::path::Path;
 
 use craft_mcp::automation::RootFlags;
-use craft_mcp::remote::Remote;
+use craft_mcp::control_auth::{ChannelName, ClientTokenFlags, ConnectError};
+use craft_mcp::remote::{Target, reach_app};
 use serde_json::{Value, json};
 
 use super::catalogue;
+use super::control::channel_name;
 use super::mcp::{Automation, Backend};
 use super::session::Session;
 
@@ -22,17 +24,37 @@ local-image — Local Image from the command line
 
 USAGE:
   local-image [FILE…]                          open the window (files go to the viewer, as `Abrir com`)
-  local-image --control PORT [--automation-read-root DIR]... [--automation-write-root DIR]...
+  local-image --control PORT [--control-token TOKEN] [--automation-read-root DIR]... [--automation-write-root DIR]...
                                                open the window with a loopback control channel on PORT
-                                               (127.0.0.1), for `mcp --connect PORT`
-  local-image mcp [--connect PORT|HOST:PORT | --headless] [--automation-read-root DIR]... [--automation-write-root DIR]...
-                                               run the MCP server on stdio. Default: drive a running
-                                               app at 127.0.0.1:7979, falling back to a headless
-                                               session. --connect takes PORT (loopback) or HOST:PORT;
-                                               a host that isn't loopback is refused. The root flags
-                                               confine the files the commands read and write (a kind
-                                               left out grants none of its access) and imply a
-                                               headless session: a running app enforces its own.
+                                               (127.0.0.1, 1 to 65535), for `mcp --connect PORT`. Every
+                                               connection must send the channel's token first: TOKEN
+                                               (at least 16 bytes; LOCALIMAGE_CONTROL_TOKEN also sets it
+                                               and, unlike an argument, is not visible to other
+                                               processes), else a random one the app writes to
+                                               control-PORT.token in %USERPROFILE%\\.localimage on
+                                               Windows (readable by you, the administrators and SYSTEM),
+                                               else in $XDG_RUNTIME_DIR/localimage or ~/.cache/localimage
+                                               (yours only). The app removes the file when it closes;
+                                               after a crash or a kill it stays until the next run on
+                                               that port replaces it. Without a token the channel does
+                                               not open.
+  local-image mcp [--connect PORT|HOST:PORT [--control-token TOKEN | --control-token-file FILE] | --headless]
+                  [--automation-read-root DIR]... [--automation-write-root DIR]...
+                                               run the MCP server on stdio. --connect takes PORT
+                                               (loopback) or HOST:PORT; a host that isn't loopback is
+                                               refused, and the app there must answer. Its token is
+                                               TOKEN, else the one in FILE, else
+                                               LOCALIMAGE_CONTROL_TOKEN, else the file the app
+                                               generated for that port (the same user on this machine
+                                               needs no flag). The token flags need --connect.
+                                               Without --connect: the app at 127.0.0.1:7979 when its
+                                               generated file for that port is there (only that file's
+                                               token is sent; never the flags or the variable), and
+                                               otherwise a headless session, with the reason on
+                                               stderr. The root flags confine the files the commands
+                                               read and write (a kind left out grants none of its
+                                               access) and imply a headless session: a running app
+                                               enforces its own.
   local-image run [--in FILE] [--cmd ID [--params JSON] | --script FILE|-]...
                                                headless batch: open FILE (or its folder), run the
                                                commands in order and print one JSON result per step.
@@ -46,6 +68,11 @@ USAGE:
 
 Every command the palette has is reachable by id here and through MCP: see `local-image commands`.
 ";
+
+/// Whether the first argument starts the command line ([`run`]) rather than the window.
+pub fn is_command_line(first: Option<&str>) -> bool {
+    matches!(first, Some("mcp" | "run" | "commands" | "-h" | "--help" | "help" | "-V" | "--version"))
+}
 
 /// Run the command line when `args` ask for it; `None` means the window (the default).
 pub fn run(args: &[String]) -> Option<i32> {
@@ -77,16 +104,41 @@ fn help() -> Result<(), String> {
     Ok(())
 }
 
-/// `mcp [--connect …|--headless] [roots…]`: the MCP server on stdio.
+/// `mcp [--connect … [--control-token …|--control-token-file …] | --headless] [roots…]`: the
+/// MCP server on stdio.
 fn mcp(args: &[String]) -> Result<(), String> {
-    let (flags, rest) = RootFlags::take(args)?;
+    let chosen = backend(args, reach_app)?;
+    let mut out = std::io::stderr();
+    if let Some(why) = &chosen.headless_because {
+        let _ = writeln!(out, "local-image: headless ({why})");
+    }
+    let _ = writeln!(out, "local-image: MCP server on stdio ({})", chosen.backend.describe());
+    let mut server = craft_mcp::Server::new(Automation::new(chosen.backend));
+    server.serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| e.to_string())
+}
+
+/// Where `mcp`'s calls go.
+struct Chosen {
+    backend: Box<dyn Backend>,
+    /// Why there is no app to drive, when `mcp` went headless on its own (not for `--headless`).
+    headless_because: Option<String>,
+}
+
+/// `mcp`'s backend from its arguments, the app reached through `reach` (the suite's
+/// [`reach_app`]; tests give the same decision over a temporary folder and a free port).
+fn backend(
+    args: &[String],
+    reach: impl FnOnce(&ChannelName, Option<&str>, ClientTokenFlags) -> Result<Target, ConnectError>,
+) -> Result<Chosen, String> {
+    let (tokens, args) = ClientTokenFlags::take(args.to_vec())?;
+    let (flags, rest) = RootFlags::take(&args)?;
     let mut connect: Option<String> = None;
     let mut headless = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--connect" => connect = Some(craft_mcp::remote::normalize_addr(it.next().ok_or("--connect needs an address")?)?),
-            other if other.starts_with("--connect=") => connect = Some(craft_mcp::remote::normalize_addr(other.trim_start_matches("--connect="))?),
+            "--connect" => connect = Some(it.next().ok_or("--connect needs an address")?.clone()),
+            other if other.starts_with("--connect=") => connect = Some(other.trim_start_matches("--connect=").to_string()),
             "--headless" => headless = true,
             other => return Err(format!("unknown mcp option `{other}`")),
         }
@@ -98,23 +150,16 @@ fn mcp(args: &[String]) -> Result<(), String> {
     if roots.is_some() && connect.is_some() {
         return Err("--automation-read-root and --automation-write-root confine the headless server; a running app enforces its own roots: start it with `local-image --control PORT --automation-read-root DIR`".into());
     }
-    let backend: Box<dyn Backend> = if let Some(roots) = roots {
-        Box::new(Session::new(Some(roots)))
-    } else if headless {
-        Box::new(Session::new(None))
-    } else if let Some(addr) = connect {
-        // An explicit address fails loudly: the agent asked for that app.
-        Box::new(Remote::connect(&addr).map_err(|e| format!("cannot connect to {addr}: {e} (start the app with `local-image --control PORT`)"))?)
-    } else {
-        match Remote::connect(craft_mcp::remote::DEFAULT_ADDR) {
-            Ok(remote) => Box::new(remote),
-            Err(_) => Box::new(Session::new(None)),
-        }
-    };
-    let mut out = std::io::stderr();
-    let _ = writeln!(out, "local-image: MCP server on stdio ({})", backend.describe());
-    let mut server = craft_mcp::Server::new(Automation::new(backend));
-    server.serve(std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| e.to_string())
+    if headless || roots.is_some() {
+        tokens.refuse_if_chosen("a headless session has no control channel")?;
+        return Ok(Chosen { backend: Box::new(Session::new(roots)), headless_because: None });
+    }
+    match reach(&channel_name()?, connect.as_deref(), tokens) {
+        Ok(Target::App(remote)) => Ok(Chosen { backend: Box::new(remote), headless_because: None }),
+        Ok(Target::Headless { why }) => Ok(Chosen { backend: Box::new(Session::new(None)), headless_because: Some(why) }),
+        Err(e) if e.nobody_listening() => Err(format!("{e} (start the app with `local-image --control PORT`)")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// `run [--in FILE] [--cmd ID [--params JSON] | --script FILE|-]…`: a headless script of commands.
@@ -222,3 +267,7 @@ fn output() -> Box<dyn Write> {
 fn output() -> Box<dyn Write> {
     Box::new(std::io::stdout())
 }
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

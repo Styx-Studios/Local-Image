@@ -5,26 +5,76 @@
 //! window through it and an agent sees the same commands the palette has.
 //!
 //! The listener is loopback only (`127.0.0.1`) and exists only while the app is started with
-//! `--control`. A loopback port is **not** authentication: any process of this machine can drive the
-//! window while it is open, as with Local Vector's channel. What the commands may touch is
-//! confined by `--automation-read-root`/`--automation-write-root` when they are given.
+//! `--control`. Reaching the port is not enough to drive the window: every connection goes through
+//! the suite's gate (`craft_mcp::control_auth::Gate`), and its first line must be
+//! `{"id": ., "method": "auth", "params": {"token": .}}` with the run's token. A connection that
+//! does not send it is answered `authentication required` (or `busy`, when the gate's places are
+//! taken) and closed before any line it sent runs; at most [`craft_mcp::control_auth::AuthLimits`]
+//! `max_authenticated` (8) connections are served at once. The token is the one given with
+//! `--control-token`, else `LOCALIMAGE_CONTROL_TOKEN`, else a random one written for the real port
+//! to `control-PORT.token` in the user's folder ([`Control::start`]). When no token can be set up
+//! the channel does not open. What the commands may touch is confined by
+//! `--automation-read-root`/`--automation-write-root` when they are given.
 //!
-//! Requests are answered by the window's own frame ([`Control::pump`]): the listener threads only
+//! Requests are answered by the window's own frame ([`Control::pump`]): the connection threads only
 //! queue them, so the commands run with the app's state and the window stays responsive.
 
+use std::ffi::OsString;
 use std::io::{BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use craft_mcp::control_auth::{AcceptLoop, AuthLimits, ChannelName, Gate, GateEvent, ServerToken, Token};
 use craft_mcp::jsonrpc::{read_line_capped, write_line};
 use serde_json::{Value, json};
 
+/// The control channel's name in the suite's scheme: it names the token folder (`.localimage`,
+/// `localimage`) and the variable a chosen token may come from (`LOCALIMAGE_CONTROL_TOKEN`). The
+/// binary is `local-image`, but a channel name has no hyphen; `localslides` and `localsheets` are
+/// spelled the same way.
+pub const CHANNEL: &str = "localimage";
+
+/// [`CHANNEL`] as the suite's [`ChannelName`]. (Not `channel`: that is `mpsc::channel` here.)
+pub fn channel_name() -> Result<ChannelName, String> {
+    ChannelName::new(CHANNEL)
+}
+
+/// The variable a chosen token may come from: [`CHANNEL`]'s (`ChannelName::env_var`).
+pub const TOKEN_VARIABLE: &str = "LOCALIMAGE_CONTROL_TOKEN";
+
+/// Take `LOCALIMAGE_CONTROL_TOKEN` out of this process's environment and return it parsed: unset or
+/// blank is `None`, anything else must be a token (the error names the variable, never its value).
+///
+/// The window calls it first thing in `main`, so the token never reaches a process the app starts
+/// (the system's opener through `ShellExecuteW` or `xdg-open`, the updater's helper, the native
+/// file picker): they inherit this process's environment.
+///
+/// # Safety
+///
+/// No other thread may read or write the environment while it runs (`std::env::remove_var`). On
+/// Windows that always holds; elsewhere call it while the process is still single-threaded.
+pub unsafe fn take_token_variable() -> Result<Option<Token>, String> {
+    let raw = std::env::var_os(TOKEN_VARIABLE);
+    if raw.is_some() {
+        // SAFETY: the caller guarantees no other thread touches the environment now.
+        unsafe { std::env::remove_var(TOKEN_VARIABLE) };
+    }
+    parse_token_variable(TOKEN_VARIABLE, raw)
+}
+
+/// The token a variable `var` holding `raw` names: `None` when unset or blank.
+fn parse_token_variable(var: &str, raw: Option<OsString>) -> Result<Option<Token>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    let raw = raw.into_string().map_err(|_| format!("{var} is not valid text"))?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Token::parse(&raw).map(Some).map_err(|e| format!("{var}: {e}"))
+}
+
 /// Longest accepted request line: parameters carry paths, not documents.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
-/// How many connections are served at once.
-pub const MAX_CONNECTIONS: usize = 8;
 /// Most requests one frame runs: a client flooding the port must not freeze the window.
 pub const MAX_PER_FRAME: usize = 64;
 
@@ -36,28 +86,64 @@ pub struct Request {
 }
 
 /// The listening control channel of a running app.
+///
+/// It owns the run's [`ServerToken`] and the gate's [`AcceptLoop`]. The app keeps the `Control` in
+/// its state, which the main thread drops when the window closes: the loop stops, the port closes
+/// and the token file is removed. Nothing removes the file when the process is killed, when the
+/// session ends under it or when it panics (the release build aborts on a panic): the file then
+/// stays until the next run on the same port replaces it. The app has no `std::process::exit`
+/// after the channel opens; one added later must drop the `Control` first.
 pub struct Control {
     port: u16,
     requests: Receiver<Request>,
+    // Field order is drop order: the loop stops before the token file goes.
+    _accepting: AcceptLoop,
+    token: ServerToken,
 }
 
 impl Control {
-    /// Listen on `127.0.0.1:port` (0 picks a free one). Fails when the port is taken, so a second
-    /// app started with the same port does not silently steal the requests.
-    pub fn start(port: u16) -> Result<Self, String> {
+    /// Listen on `127.0.0.1:port` with the run's token: `chosen` (from `--control-token`, else
+    /// `LOCALIMAGE_CONTROL_TOKEN`, which `main` took out of the environment), else a generated one
+    /// written to the user's folder (`%USERPROFILE%\.localimage` on Windows,
+    /// `$XDG_RUNTIME_DIR/localimage` or `~/.cache/localimage` elsewhere) for the real port. Fails
+    /// when the port is taken, so a second app started with the same port does not silently steal
+    /// the requests, and when no token can be set up: the channel never opens without one.
+    pub fn start(port: u16, chosen: Option<Token>) -> Result<Self, String> {
+        let name = channel_name()?;
+        // `chosen` already carries the variable (taken out of the environment), so `establish`
+        // finds it unset and goes on to the user's folder.
+        Self::start_with(port, AuthLimits::default(), |listener| ServerToken::establish(&name, listener, chosen))
+    }
+
+    /// [`Control::start`] with the gate's `limits` and the token set up by `establish` on the bound
+    /// listener (tests: short limits, and `TestTokenDir::establish` on a temporary folder, never the
+    /// user's own).
+    pub fn start_with(port: u16, limits: AuthLimits, establish: impl FnOnce(&TcpListener) -> std::io::Result<ServerToken>) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             .map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e} (choose another port)"))?;
         let port = listener.local_addr().map_err(|e| format!("control listener: {e}"))?.port();
+        // The listener is dropped (the port closed) when this fails: no channel without a token.
+        let token = establish(&listener)
+            .map_err(|e| format!("cannot set up the control token for 127.0.0.1:{port}: {e} (the control channel stays closed)"))?;
+        for stale in token.stale_files() {
+            // A file an earlier run left, which a client may still read; never a token.
+            eprintln!("local-image: {stale}");
+        }
+        let gate = Gate::with_limits(token.token().clone(), limits).on_event(report);
+        let refusing = gate.clone();
         let (tx, requests) = channel();
-        let connections = Arc::new(AtomicUsize::new(0));
-        std::thread::Builder::new()
-            .name("control-listener".into())
-            .spawn(move || accept_loop(listener, tx, connections))
+        let accepting = gate
+            .spawn(listener, move |reader, writer| serve_client(&refusing, reader, writer, &tx))
             .map_err(|e| format!("cannot start the control listener: {e}"))?;
-        Ok(Self { port, requests })
+        Ok(Self { port, requests, _accepting: accepting, token })
     }
 
-    /// The port the channel listens on (`--control 0` picks one).
+    /// The file the generated token was written to; `None` for a token the user chose.
+    pub fn token_file(&self) -> Option<&Path> {
+        self.token.file()
+    }
+
+    /// The port the channel listens on.
     pub fn port(&self) -> u16 {
         self.port
     }
@@ -82,34 +168,25 @@ impl Control {
     }
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<Request>, connections: Arc<AtomicUsize>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        // fetch_add first, so two threads agreeing on the same count cannot both pass the limit.
-        if connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-            connections.fetch_sub(1, Ordering::SeqCst);
-            // No id: the client sent nothing this line answers, and `Remote` reads it as a refusal
-            // that ran nothing.
-            refuse(stream, "too many control connections");
-            continue;
-        }
-        let tx = tx.clone();
-        let counter = Arc::clone(&connections);
-        let spawned = std::thread::Builder::new().name("control-client".into()).spawn(move || {
-            serve_client(stream, tx);
-            counter.fetch_sub(1, Ordering::SeqCst);
-        });
-        if spawned.is_err() {
-            connections.fetch_sub(1, Ordering::SeqCst);
-        }
+/// What the user needs to hear from the gate: the listener failing, or the machine out of threads.
+/// Floods and handshakes are routine and not logged. Runs on the gate's threads: it never blocks
+/// on anything but stderr and never panics (a failed write is dropped; the release build aborts on
+/// a panic).
+fn report(event: GateEvent) {
+    let worth_saying = match &event {
+        GateEvent::AcceptFailed { retry_in, .. } => !retry_in.is_zero(),
+        GateEvent::NoThread { .. } => true,
+        _ => false,
+    };
+    if worth_saying {
+        let _ = writeln!(std::io::stderr(), "local-image: control: {event:?}");
     }
 }
 
-/// Answer one client: one request per line, one reply per line, until it hangs up.
-fn serve_client(stream: TcpStream, tx: Sender<Request>) {
-    let Ok(read) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(read);
-    let mut writer = stream;
+/// Answer one authenticated client: one request per line, one reply per line, until it hangs up
+/// or stays idle past the gate's idle timeout (600 s; the read fails and the connection closes
+/// without a word). `reader` may already hold a request sent in the same write as the token.
+fn serve_client(gate: &Gate, mut reader: BufReader<TcpStream>, mut writer: TcpStream, tx: &Sender<Request>) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -118,26 +195,26 @@ fn serve_client(stream: TcpStream, tx: Sender<Request>) {
             _ => return,
         }
         if line.len() > MAX_LINE_BYTES {
-            refuse(writer, "request line too long");
+            gate.refuse_and_close(&mut reader, &mut writer, "request line too long");
             return;
         }
         let request = match std::str::from_utf8(&line).map_err(|_| "the request is not UTF-8".to_string()).and_then(parse) {
             Ok(request) => request,
             Err(why) => {
-                refuse(writer, &why);
+                gate.refuse_and_close(&mut reader, &mut writer, &why);
                 return;
             }
         };
         let (reply_tx, reply_rx) = channel();
         let queued = Request { method: request.method, params: request.params, reply: reply_tx };
         if tx.send(queued).is_err() {
-            refuse(writer, "the app is closing");
+            gate.refuse_and_close(&mut reader, &mut writer, "the app is closing");
             return;
         }
         let outcome = match reply_rx.recv() {
             Ok(outcome) => outcome,
             Err(_) => {
-                refuse(writer, "the app closed the request");
+                gate.refuse_and_close(&mut reader, &mut writer, "the app closed the request");
                 return;
             }
         };
@@ -171,78 +248,6 @@ fn parse(line: &str) -> Result<Parsed, String> {
     Ok(Parsed { id, method, params })
 }
 
-/// Tell the client why this line ran nothing, without an id (the connection is then closed).
-fn refuse(mut stream: TcpStream, why: &str) {
-    let _ = write_line(&mut stream, &json!({"ok": false, "error": why}).to_string());
-    let _ = stream.flush();
-}
-
 #[cfg(test)]
-mod tests {
-    use std::io::BufRead;
-    use std::time::{Duration, Instant};
-
-    use super::*;
-    use crate::automation::session::Session;
-
-    /// Answer requests until the client's call comes back, so a test is not a busy loop.
-    fn answer(control: &mut Control, session: &mut Session, until: impl Fn() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !until() {
-            assert!(Instant::now() < deadline, "the control channel never answered");
-            control.pump(|method, params| session.call(method, params));
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    #[test]
-    fn a_request_is_answered_over_loopback() {
-        let mut control = Control::start(0).expect("a free loopback port");
-        let mut session = Session::new(None);
-        let dir = std::env::temp_dir().join(format!("local-image-control-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp folder");
-        image::RgbImage::from_pixel(4, 3, image::Rgb([1, 2, 3])).save(dir.join("a.png")).expect("a test image");
-        let addr = format!("127.0.0.1:{}", control.port());
-        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&asked);
-        let path = dir.to_string_lossy().to_string();
-        let client = std::thread::spawn(move || {
-            let mut remote = craft_mcp::remote::Remote::connect(&addr).expect("the channel listens");
-            let listed = remote.call("command.list", serde_json::json!({"filter": "export"})).expect("command.list");
-            let opened = remote.call("command.execute", serde_json::json!({"command": "file.open_folder", "params": {"path": path}})).expect("open");
-            // A method the app has not is an error, not a dropped connection.
-            let refused = remote.call("nope.nothing", serde_json::json!({})).expect_err("unknown method");
-            flag.store(true, Ordering::SeqCst);
-            (listed, opened, refused)
-        });
-        answer(&mut control, &mut session, || asked.load(Ordering::SeqCst));
-        let (listed, opened, refused) = client.join().expect("the client thread");
-        assert_eq!(listed[0]["id"], "file.export_clean");
-        assert_eq!(opened["count"], 1);
-        assert!(refused.contains("unknown method"), "{refused}");
-        std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[test]
-    fn a_bad_line_is_refused_and_the_channel_keeps_its_port() {
-        let control = Control::start(0).expect("a free loopback port");
-        let port = control.port();
-        assert_ne!(port, 0);
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        stream.write_all(b"not json\n").expect("write");
-        let mut reply = String::new();
-        BufReader::new(stream.try_clone().expect("clone")).read_line(&mut reply).expect("read");
-        assert!(reply.contains("\"ok\":false") && reply.contains("bad request JSON"), "{reply}");
-        // The listener is still there for the next client.
-        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
-    }
-
-    #[test]
-    fn the_port_is_loopback_only_and_taken_ports_are_reported() {
-        let control = Control::start(0).expect("a free loopback port");
-        match Control::start(control.port()) {
-            Ok(_) => panic!("the port is taken, so a second listener cannot have it"),
-            Err(e) => assert!(e.contains("cannot listen on 127.0.0.1"), "{e}"),
-        }
-    }
-}
+#[path = "control_tests.rs"]
+mod tests;

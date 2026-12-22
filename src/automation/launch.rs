@@ -1,9 +1,11 @@
 //! The window's arguments: the file to open (`Abrir com` and the command line pass it),
-//! `--control PORT` and the automation roots that confine what its control channel may touch.
+//! `--control PORT`, the token its clients must send (`--control-token`) and the automation roots
+//! that confine what its control channel may touch.
 
 use std::path::PathBuf;
 
 use craft_mcp::automation::RootFlags;
+use craft_mcp::control_auth::{Token, take_token_flag};
 
 /// What the window was started with.
 #[derive(Debug, Default)]
@@ -12,14 +14,19 @@ pub struct Launch {
     pub file: Option<PathBuf>,
     /// The loopback control channel's port (`--control PORT`).
     pub control: Option<u16>,
+    /// The token the user chose for that channel (`--control-token`); none: the variable, else a
+    /// generated one ([`super::control::Control::start`]).
+    pub token: Option<Token>,
     /// The folders the control channel's commands may read and write.
     pub roots: RootFlags,
 }
 
-/// Parse the window's arguments. The root flags are the suite's (they may come before or after
-/// `--control`, and as `--flag=DIR`), so one client configuration works in every Craft app.
+/// Parse the window's arguments. The root flags and `--control-token` are the suite's (they may
+/// come before or after `--control`, and as `--flag=VALUE`), so one client configuration works in
+/// every Craft app. An invalid token is an error that never repeats it.
 pub fn parse(args: &[String]) -> Result<Launch, String> {
-    let (roots, rest) = RootFlags::take(args)?;
+    let (token, args) = take_token_flag(args.to_vec())?;
+    let (roots, rest) = RootFlags::take(&args)?;
     let mut file = None;
     let mut control = None;
     let mut it = rest.iter();
@@ -36,7 +43,10 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     if control.is_none() && !roots.is_empty() {
         return Err("--automation-read-root and --automation-write-root confine the control channel: start the app with `--control PORT`".into());
     }
-    Ok(Launch { file, control, roots })
+    if control.is_none() && token.is_some() {
+        return Err("--control-token is the control channel's token: start the app with `--control PORT`".into());
+    }
+    Ok(Launch { file, control, token, roots })
 }
 
 fn port(raw: &str) -> Result<u16, String> {
@@ -82,5 +92,34 @@ mod tests {
         assert_eq!(launch.roots.read, ["in"]);
         let e = parse(&args(&["--automation-read-root", "in"])).unwrap_err();
         assert!(e.contains("confine the control channel") && e.contains("--control"), "{e}");
+    }
+
+    #[test]
+    fn the_control_token_belongs_to_the_control_channel() {
+        let chosen = "a-token-the-user-chose-0123456789";
+        let launch = parse(&args(&["--control-token", chosen, "--control", "7979", "a.png"])).expect("a token with control");
+        assert_eq!(launch.token, Some(Token::parse(chosen).expect("a token")));
+        assert_eq!(launch.control, Some(7979));
+        assert_eq!(launch.file, Some(PathBuf::from("a.png")));
+        let inline = parse(&args(&["--control=7979", &format!("--control-token={chosen}")])).expect("inline");
+        assert!(inline.token.is_some());
+        assert!(parse(&args(&["--control", "7979"])).expect("no token").token.is_none());
+        let e = parse(&args(&["--control-token", chosen])).unwrap_err();
+        assert!(e.contains("--control PORT") && !e.contains(chosen), "{e}");
+    }
+
+    #[test]
+    fn an_invalid_control_token_is_refused_without_repeating_it() {
+        for bad in [
+            &["--control", "7979", "--control-token", "short"][..],
+            &["--control", "7979", "--control-token"],
+            &["--control", "7979", "--control-token", "--automation-read-root", "in"],
+        ] {
+            let e = parse(&args(bad)).unwrap_err();
+            assert!(e.contains("--control-token"), "{e}");
+            assert!(!e.contains("short"), "{e}");
+        }
+        let twice = ["--control", "7979", "--control-token", "a-token-the-user-chose-0123456789", "--control-token=another-token-0123456789"];
+        assert!(parse(&args(&twice)).unwrap_err().contains("twice"));
     }
 }
