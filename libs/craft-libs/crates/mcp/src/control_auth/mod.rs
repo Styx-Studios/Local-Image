@@ -48,14 +48,14 @@ use std::fmt;
 
 use serde_json::{Value, json};
 
+pub use accept::AcceptLoop;
 pub(crate) use client::ClientAuth;
 pub use client::{Lookup, TokenSource};
 pub(crate) use connect::{Dial, authenticated_connection, connect_failure};
 pub use connect::{connect_first, loopback_candidates};
 pub use error::ConnectError;
-pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
-pub use accept::AcceptLoop;
 pub use events::{GateEvent, HandshakeOutcome};
+pub use flag::{ClientTokenFlags, TOKEN_FILE_FLAG, TOKEN_FLAG, take_token_flag};
 pub use gate::Gate;
 pub use handshake::{Admitted, Authenticated, AuthenticatedPlace, HandshakeError};
 pub use limits::{AuthLimits, MAX_AUTH_TIMEOUT, MAX_REFUSED_GRACE};
@@ -182,6 +182,15 @@ impl ChannelName {
     pub fn env_var(&self) -> String {
         format!("{}_CONTROL_TOKEN", self.0.to_ascii_uppercase())
     }
+
+    /// The token in this app's variable ([`ChannelName::env_var`]) whose value is `raw`, as the
+    /// app read it (`std::env::var_os`) before removing it from its environment: `Ok(None)` when
+    /// unset or blank, `Err` (naming the variable, never its value) when it is not valid text or
+    /// not a token. The same reading [`ServerToken::establish`] and the client make of the
+    /// environment.
+    pub fn token_from_variable(&self, raw: Option<OsString>) -> Result<Option<Token>, String> {
+        parse_env_value(&self.env_var(), raw)
+    }
 }
 
 /// Compare two secrets without stopping at the first difference. Unequal lengths are unequal at
@@ -223,6 +232,17 @@ pub fn check_first_line(line: &str, token: &Token) -> Result<Value, Value> {
 /// The refusal line ([`REFUSED`]), without an id.
 fn refused() -> Value {
     json!({"ok": false, "error": REFUSED})
+}
+
+/// The environment as `env` reads it, except the app's token variable, whose value is `variable`
+/// (what the app read before removing it): the one environment every reader of the variable sees.
+pub(crate) fn with_variable(
+    name: &ChannelName,
+    variable: Option<OsString>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> impl Fn(&str) -> Option<OsString> {
+    let token_var = name.env_var();
+    move |var: &str| if var == token_var { variable.clone() } else { env(var) }
 }
 
 /// The token in an environment variable `var` whose value is `raw`: `Ok(None)` when unset or
