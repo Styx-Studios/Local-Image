@@ -291,12 +291,13 @@ fn silent_connections_do_not_keep_the_owner_out() {
 
 #[test]
 fn the_token_variable_is_a_token_or_unset() {
-    let var = TOKEN_VARIABLE;
-    assert_eq!(channel_name().expect("the channel name").env_var(), var, "the suite's name for it");
-    assert!(parse_token_variable(var, None).expect("unset").is_none());
-    assert!(parse_token_variable(var, Some("   ".into())).expect("blank").is_none());
-    let token = parse_token_variable(var, Some("a-token-the-user-chose-0123456789".into())).expect("a token");
+    // The name `main` takes out of the environment, and how the suite reads its value.
+    let name = channel_name().expect("the channel name");
+    assert_eq!(name.env_var(), "LOCALIMAGE_CONTROL_TOKEN");
+    assert!(name.token_from_variable(None).expect("unset").is_none());
+    assert!(name.token_from_variable(Some("   ".into())).expect("blank").is_none());
+    let token = name.token_from_variable(Some("a-token-the-user-chose-0123456789".into())).expect("a token");
     assert_eq!(token, Some(Token::parse("a-token-the-user-chose-0123456789").expect("a token")));
-    let e = parse_token_variable(var, Some("short".into())).expect_err("too short");
-    assert!(e.contains(var) && e.contains("16 bytes") && !e.contains("short"), "{e}");
+    let e = name.token_from_variable(Some("short".into())).expect_err("too short");
+    assert!(e.contains("LOCALIMAGE_CONTROL_TOKEN") && e.contains("16 bytes") && !e.contains("short"), "{e}");
 }

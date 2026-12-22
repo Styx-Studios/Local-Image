@@ -32,6 +32,7 @@ mod workarea;
 #[cfg(test)]
 mod ui_tests;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 
@@ -65,16 +66,19 @@ fn load_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
-    // The control token's variable leaves the environment first thing, so no process the window
-    // starts (the system's opener, the updater's helper, the file picker) inherits it. The command
-    // line keeps it: `mcp --connect` reads it, and starts no process.
-    let first = std::env::args_os().nth(1);
-    let token_variable = if automation::cli::is_command_line(first.as_deref().and_then(std::ffi::OsStr::to_str)) {
-        Ok(None)
-    } else {
-        // SAFETY: nothing has started a thread yet (this is the first statement of `main`, and no
-        // static of this program starts one), so no other thread reads or writes the environment.
-        unsafe { automation::control::take_token_variable() }
+    // The control token's variable leaves the environment first thing, in every mode, so no
+    // process the app starts (the system's opener, the updater's helper, the file picker) inherits
+    // it; its value goes on by hand: to the window's channel and to `mcp --connect`.
+    let token_variable = match automation::control::channel_name() {
+        Ok(name) => {
+            let value = std::env::var_os(name.env_var());
+            // SAFETY: this is the first statement of `main`, nothing has started a thread yet and no
+            // static of this program starts one, so no other thread reads or writes the environment.
+            unsafe { std::env::remove_var(name.env_var()) };
+            value
+        }
+        // A constant name: never refused (the channel would then refuse to open, saying why).
+        Err(_) => None,
     };
 
     // JPEG XL: registra o decoder jxl-rs (o mesmo do Chrome/Firefox) no
@@ -92,7 +96,7 @@ fn main() -> eframe::Result<()> {
     // janela — um arquivo (o "Abrir com" do Windows), `--control PORT` e as
     // raízes de automação.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(code) = automation::cli::run(&args) {
+    if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
         std::process::exit(code);
     }
     let launch = match automation::launch::parse(&args) {
@@ -115,21 +119,18 @@ fn main() -> eframe::Result<()> {
     // above, else a generated one written for the port. The `Control` lives in the app's state; its
     // drop on the way out stops the channel and removes the token file (no `std::process::exit`
     // follows).
-    let control = match launch.control.map(|port| {
-        let chosen = match launch.token {
-            Some(flag) => Ok(Some(flag)),
-            None => token_variable,
-        };
-        chosen.and_then(|chosen| automation::control::Control::start(port, chosen))
-    }) {
+    let control = match launch.control.map(|port| automation::control::Control::start(port, launch.token, token_variable)) {
         None => None,
         Some(Ok(control)) => {
-            eprintln!("local-image: control channel on 127.0.0.1:{}", control.port());
+            // Not `eprintln!` once the channel is open: it panics when the write fails, and a panic
+            // (an abort in the release build) would leave the token file behind.
+            let mut err = std::io::stderr();
+            let _ = writeln!(err, "local-image: control channel on 127.0.0.1:{}", control.port());
             // Where the token is, never the token itself.
-            match control.token_file() {
-                Some(file) => eprintln!("local-image: control token in {}", file.display()),
-                None => eprintln!("local-image: control token chosen with --control-token or {}", automation::control::TOKEN_VARIABLE),
-            }
+            let _ = match control.token_file() {
+                Some(file) => writeln!(err, "local-image: control token in {}", file.display()),
+                None => writeln!(err, "local-image: control token chosen with --control-token or LOCALIMAGE_CONTROL_TOKEN"),
+            };
             Some(control)
         }
         Some(Err(e)) => {
@@ -204,7 +205,7 @@ fn shell_open(target: &str) -> Result<(), String> {
         // The control token never goes to the opener (`main` already took it out of the environment).
         std::process::Command::new("xdg-open")
             .arg(target)
-            .env_remove(automation::control::TOKEN_VARIABLE)
+            .env_remove("LOCALIMAGE_CONTROL_TOKEN")
             .spawn()
             .map(|_| ())
             .map_err(|e| format!("xdg-open {target}: {e}"))

@@ -40,39 +40,6 @@ pub fn channel_name() -> Result<ChannelName, String> {
     ChannelName::new(CHANNEL)
 }
 
-/// The variable a chosen token may come from: [`CHANNEL`]'s (`ChannelName::env_var`).
-pub const TOKEN_VARIABLE: &str = "LOCALIMAGE_CONTROL_TOKEN";
-
-/// Take `LOCALIMAGE_CONTROL_TOKEN` out of this process's environment and return it parsed: unset or
-/// blank is `None`, anything else must be a token (the error names the variable, never its value).
-///
-/// The window calls it first thing in `main`, so the token never reaches a process the app starts
-/// (the system's opener through `ShellExecuteW` or `xdg-open`, the updater's helper, the native
-/// file picker): they inherit this process's environment.
-///
-/// # Safety
-///
-/// No other thread may read or write the environment while it runs (`std::env::remove_var`). On
-/// Windows that always holds; elsewhere call it while the process is still single-threaded.
-pub unsafe fn take_token_variable() -> Result<Option<Token>, String> {
-    let raw = std::env::var_os(TOKEN_VARIABLE);
-    if raw.is_some() {
-        // SAFETY: the caller guarantees no other thread touches the environment now.
-        unsafe { std::env::remove_var(TOKEN_VARIABLE) };
-    }
-    parse_token_variable(TOKEN_VARIABLE, raw)
-}
-
-/// The token a variable `var` holding `raw` names: `None` when unset or blank.
-fn parse_token_variable(var: &str, raw: Option<OsString>) -> Result<Option<Token>, String> {
-    let Some(raw) = raw else { return Ok(None) };
-    let raw = raw.into_string().map_err(|_| format!("{var} is not valid text"))?;
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    Token::parse(&raw).map(Some).map_err(|e| format!("{var}: {e}"))
-}
-
 /// Longest accepted request line: parameters carry paths, not documents.
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Most requests one frame runs: a client flooding the port must not freeze the window.
@@ -102,17 +69,16 @@ pub struct Control {
 }
 
 impl Control {
-    /// Listen on `127.0.0.1:port` with the run's token: `chosen` (from `--control-token`, else
-    /// `LOCALIMAGE_CONTROL_TOKEN`, which `main` took out of the environment), else a generated one
-    /// written to the user's folder (`%USERPROFILE%\.localimage` on Windows,
-    /// `$XDG_RUNTIME_DIR/localimage` or `~/.cache/localimage` elsewhere) for the real port. Fails
-    /// when the port is taken, so a second app started with the same port does not silently steal
-    /// the requests, and when no token can be set up: the channel never opens without one.
-    pub fn start(port: u16, chosen: Option<Token>) -> Result<Self, String> {
+    /// Listen on `127.0.0.1:port` with the run's token: `flag` (`--control-token`), else `variable`
+    /// (the value of `LOCALIMAGE_CONTROL_TOKEN`, which `main` took out of the environment first
+    /// thing; invalid is an error naming it), else a generated one written to the user's folder
+    /// (`%USERPROFILE%\.localimage` on Windows, `$XDG_RUNTIME_DIR/localimage` or
+    /// `~/.cache/localimage` elsewhere) for the real port. Fails when the port is taken, so a second
+    /// app started with the same port does not silently steal the requests, and when no token can
+    /// be set up: the channel never opens without one.
+    pub fn start(port: u16, flag: Option<Token>, variable: Option<OsString>) -> Result<Self, String> {
         let name = channel_name()?;
-        // `chosen` already carries the variable (taken out of the environment), so `establish`
-        // finds it unset and goes on to the user's folder.
-        Self::start_with(port, AuthLimits::default(), |listener| ServerToken::establish(&name, listener, chosen))
+        Self::start_with(port, AuthLimits::default(), |listener| ServerToken::establish_with_variable(&name, listener, flag, variable))
     }
 
     /// [`Control::start`] with the gate's `limits` and the token set up by `establish` on the bound
@@ -126,10 +92,12 @@ impl Control {
         let token = establish(&listener)
             .map_err(|e| format!("cannot set up the control token for 127.0.0.1:{port}: {e} (the control channel stays closed)"))?;
         for stale in token.stale_files() {
-            // A file an earlier run left, which a client may still read; never a token.
-            eprintln!("local-image: {stale}");
+            // A file an earlier run left, which a client may still read; never a token. Not
+            // `eprintln!`: it panics when the write fails, and with the token file written a panic
+            // (an abort in the release build) would leave it behind.
+            let _ = writeln!(std::io::stderr(), "local-image: {stale}");
         }
-        let gate = Gate::with_limits(token.token().clone(), limits).on_event(report);
+        let gate = Gate::with_limits(token.token().clone(), limits).on_event(reporter());
         let refusing = gate.clone();
         let (tx, requests) = channel();
         let accepting = gate
@@ -168,18 +136,33 @@ impl Control {
     }
 }
 
-/// What the user needs to hear from the gate: the listener failing, or the machine out of threads.
-/// Floods and handshakes are routine and not logged. Runs on the gate's threads: it never blocks
-/// on anything but stderr and never panics (a failed write is dropped; the release build aborts on
-/// a panic).
-fn report(event: GateEvent) {
-    let worth_saying = match &event {
-        GateEvent::AcceptFailed { retry_in, .. } => !retry_in.is_zero(),
-        GateEvent::NoThread { .. } => true,
-        _ => false,
-    };
-    if worth_saying {
-        let _ = writeln!(std::io::stderr(), "local-image: control: {event:?}");
+/// The gate's callback: what the user needs to hear (the listener failing, the machine out of
+/// threads), handed to a thread of its own that writes it to stderr. The callback runs on the
+/// gate's threads, the accepting one included, so it never writes itself: a write to stderr blocks
+/// when stderr is a full pipe, and a blocked accepting thread would hold the window's close in the
+/// loop's stop. It only `try_send`s to a bounded channel, dropping the line when the channel is
+/// full, and never panics. Floods and handshakes are routine and not logged. The writing thread
+/// ends when the gate (and with it the sender) is dropped; without a thread, nothing is logged.
+fn reporter() -> impl Fn(GateEvent) + Send + Sync + 'static {
+    let (report, reports) = std::sync::mpsc::sync_channel::<String>(64);
+    let logging = std::thread::Builder::new().name("control-log".into()).spawn(move || {
+        for line in reports {
+            // A failed write is dropped: a panic here would abort the release build.
+            let _ = writeln!(std::io::stderr(), "local-image: control: {line}");
+        }
+    });
+    // No thread: the receiver is gone and every `try_send` fails, which is the "nothing logged".
+    drop(logging);
+    move |event| {
+        let worth_saying = match &event {
+            GateEvent::AcceptFailed { retry_in, .. } => !retry_in.is_zero(),
+            GateEvent::NoThread { .. } => true,
+            _ => false,
+        };
+        if worth_saying {
+            // Full or closed: the line is dropped rather than waited for.
+            let _ = report.try_send(format!("{event:?}"));
+        }
     }
 }
 

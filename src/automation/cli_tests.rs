@@ -214,16 +214,6 @@ fn the_token_flags_of_mcp_are_strict() {
     assert!(!unused.dialed());
 }
 
-#[test]
-fn the_command_line_is_told_from_the_window() {
-    for first in ["mcp", "run", "commands", "--help", "-h", "help", "--version", "-V"] {
-        assert!(is_command_line(Some(first)), "{first}");
-    }
-    for first in [None, Some("a.png"), Some("--control"), Some("--control-token")] {
-        assert!(!is_command_line(first), "{first:?}");
-    }
-}
-
 /// The hint to start the app is for the one case where nothing listens at the port given; a live
 /// app that refuses, is busy, or whose token is nowhere to be found gets no such hint.
 #[test]

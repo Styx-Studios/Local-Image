@@ -5,12 +5,13 @@
 //! the `--automation-read-root`/`--automation-write-root` flags. The commands are Local Image's
 //! ([`super::catalogue`]), so the CLI, the MCP server and the palette reach the same ids.
 
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
 use craft_mcp::automation::RootFlags;
 use craft_mcp::control_auth::{ChannelName, ClientTokenFlags, ConnectError};
-use craft_mcp::remote::{Target, reach_app};
+use craft_mcp::remote::{Target, reach_app_with_variable};
 use serde_json::{Value, json};
 
 use super::catalogue;
@@ -29,8 +30,8 @@ USAGE:
                                                (127.0.0.1, 1 to 65535), for `mcp --connect PORT`. Every
                                                connection must send the channel's token first: TOKEN
                                                (at least 16 bytes; LOCALIMAGE_CONTROL_TOKEN also sets it
-                                               and, unlike an argument, is not visible to other
-                                               processes), else a random one the app writes to
+                                               and, unlike an argument, does not show in the process
+                                               list), else a random one the app writes to
                                                control-PORT.token in %USERPROFILE%\\.localimage on
                                                Windows (readable by you, the administrators and SYSTEM),
                                                else in $XDG_RUNTIME_DIR/localimage or ~/.cache/localimage
@@ -49,9 +50,15 @@ USAGE:
                                                needs no flag). The token flags need --connect.
                                                Without --connect: the app at 127.0.0.1:7979 when its
                                                generated file for that port is there (only that file's
-                                               token is sent; never the flags or the variable), and
-                                               otherwise a headless session, with the reason on
-                                               stderr. The root flags confine the files the commands
+                                               token is sent; never the flags or the variable).
+                                               Otherwise a headless session, with the reason on
+                                               stderr: no such file, nothing listening there, or
+                                               something there that is not this app's channel. It is
+                                               an error instead when LOCALIMAGE_CONTROL_TOKEN is not a
+                                               token, the file cannot be read, or the app is busy
+                                               (or takes the token and closes without a word).
+                                               Errors go to stderr; stdout carries only JSON-RPC.
+                                               The root flags confine the files the commands
                                                read and write (a kind left out grants none of its
                                                access) and imply a headless session: a running app
                                                enforces its own.
@@ -69,15 +76,22 @@ USAGE:
 Every command the palette has is reachable by id here and through MCP: see `local-image commands`.
 ";
 
-/// Whether the first argument starts the command line ([`run`]) rather than the window.
-pub fn is_command_line(first: Option<&str>) -> bool {
-    matches!(first, Some("mcp" | "run" | "commands" | "-h" | "--help" | "help" | "-V" | "--version"))
-}
-
 /// Run the command line when `args` ask for it; `None` means the window (the default).
-pub fn run(args: &[String]) -> Option<i32> {
+/// `token_variable` is the value of `LOCALIMAGE_CONTROL_TOKEN`, which `main` took out of the
+/// environment (`mcp --connect` sends it).
+pub fn run(args: &[String], token_variable: Option<OsString>) -> Option<i32> {
+    if args.first().map(String::as_str) == Some("mcp") {
+        // `mcp`'s stdout is its client's JSON-RPC channel: its errors go to stderr, as its other
+        // messages do.
+        return Some(match mcp(&args[1..], token_variable) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "local-image: {e}");
+                1
+            }
+        });
+    }
     let outcome = match args.first().map(String::as_str) {
-        Some("mcp") => mcp(&args[1..]),
         Some("run") => batch(&args[1..]),
         Some("commands") => commands(&args[1..]),
         Some("-h" | "--help" | "help") => help(),
@@ -106,8 +120,8 @@ fn help() -> Result<(), String> {
 
 /// `mcp [--connect … [--control-token …|--control-token-file …] | --headless] [roots…]`: the
 /// MCP server on stdio.
-fn mcp(args: &[String]) -> Result<(), String> {
-    let chosen = backend(args, reach_app)?;
+fn mcp(args: &[String], token_variable: Option<OsString>) -> Result<(), String> {
+    let chosen = backend(args, |name, connect, tokens| reach_app_with_variable(name, connect, tokens, token_variable))?;
     let mut out = std::io::stderr();
     if let Some(why) = &chosen.headless_because {
         let _ = writeln!(out, "local-image: headless ({why})");
@@ -125,7 +139,7 @@ struct Chosen {
 }
 
 /// `mcp`'s backend from its arguments, the app reached through `reach` (the suite's
-/// [`reach_app`]; tests give the same decision over a temporary folder and a free port).
+/// [`reach_app_with_variable`]; tests give the same decision over a temporary folder and a free port).
 fn backend(
     args: &[String],
     reach: impl FnOnce(&ChannelName, Option<&str>, ClientTokenFlags) -> Result<Target, ConnectError>,
