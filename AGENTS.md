@@ -52,6 +52,33 @@ changing anything:** the rules below are the summary, not the whole.
 - `src/` — single-crate app (`src/pickers.rs`: async native picker, modelled on local-pdf;
   also `src/i18n.rs`, `src/prefs.rs`, `src/theme.rs`, `src/shell.rs` and
   `i18n/locales/<code>/*.tsv`)
+- `src/system.rs`: whatever reaches the person's computer (settings folder, updater, opening a page or a video, the
+  folder dialog) is in `src/system/real.rs`, which the test program does not compile; the tests get
+  `src/system/double.rs`. `src/system_tests.rs` refuses a way to the system anywhere else, and a test that starts a
+  program, opens the real channel or makes a temporary folder outside `src/scratch.rs` (whose folders go with the
+  test, also when it fails). A new way to the system goes into both files
+- `src/main.rs`: the first statement of `main` is `let opengl = craft_platform::graphics::answer_opengl_probe();`, and
+  nothing goes before it: to try the OpenGL driver, the app starts a copy of itself, and that copy runs whatever comes
+  first. `main_answers_the_opengl_probe_first` refuses anything else there, and `tests/opengl_probe_copy.rs`
+  (Windows) runs the program as that copy. The window opens through `craft_platform::graphics::Launch` (`opening()`),
+  never `eframe::run_native`: backends, second start, translated message and a non-zero exit code when nothing opens,
+  and `graphics.log` in the settings folder. `creator()` owns the settings, the file, the control channel and the
+  roots: `Launch` runs it once at most, and drops it, with the channel and its token file, when no window opens
+- Command line: `src/automation/launch.rs` (the window) and `src/automation/cli.rs` (`mcp`, `run`, `commands`, help).
+  Arguments are `OsString`: a file name need not be text. What begins with `-` is an option until `--`; one the app
+  does not have is exit code 2 and no window, told by `control_auth::option_name`. No message repeats a value, which
+  may be the control token
+- `config.json` is written by `prefs::Store`: only what changed in this window, over what the file has now, under
+  `config.lock`, through `files::replace` (temporary file in the same folder and rename; the clean export uses it
+  too). A failed save is told once, stays pending and is tried by the next one
+- Closing: the updater closes the app without asking, so its card is drawn by `update_step` with
+  `show_if(ctx, !self.work_in_progress())`. Anything new that a close would cut goes into `work_in_progress`, with a
+  test in `src/ui_tests/closing.rs`; today: an export being written (5 minutes at most), the folder dialog, a reply of
+  the control channel (10 seconds at most). `on_session_end` (Windows signing out or shutting down) tries a failed
+  save again and waits 2 seconds at most for an export; it opens no dialog and must not panic (release builds abort)
+- Keyboard: under a modal (`top_modal_layer()`: the update card, the Settings) the app reads no key and `Ctrl+K` opens
+  nothing. A new shortcut goes after that check and into `src/ui_tests/keys.rs`. The EXIF panel is not a modal: the
+  shortcuts work with it open
 - Suite shell = `src/shell.rs` + craft-icons + craft-palette + craft-desktop-theme
   (mirrors of local-libs)
 - `icons/` — app icons (1024 PNG master)
@@ -104,19 +131,20 @@ refused before connecting). The channel is authenticated with the suite's `craft
   `$XDG_RUNTIME_DIR/localimage` / `~/.cache/localimage` elsewhere (0600 in a 0700 folder). The channel name is
   `localimage` (`control::CHANNEL`). When no token can be set up (an invalid variable, no user folder, a folder
   that is a link) the app does not start, as with a taken port; the reason goes to stderr.
-- **The variable never reaches a child.** `main` takes `LOCALIMAGE_CONTROL_TOKEN` out of its own environment as
-  its first statement, in every mode (`var_os` and `remove_var`, before any thread exists), and hands the value
+- **The variable never reaches a child.** `main` takes `LOCALIMAGE_CONTROL_TOKEN` out of its own environment right
+  after the OpenGL probe, in every mode (`var_os` and `remove_var`, before any thread exists), and hands the value
   over: to the window's channel (`ServerToken::establish_with_variable`) and to `mcp`
   (`reach_app_with_variable`). The system's opener (`ShellExecuteW`, `xdg-open`, which also gets `env_remove`),
   the updater's helper and the file picker never inherit it. An invalid value is an error only where the suite's
-  lib says so: with `--control` and no `--control-token`, and in `mcp` (with or without `--connect`). On Linux the
+  lib says so: with `--control` and no `--control-token`, and in `mcp` when it looks for an app and no token flag was
+  given (`--headless`, the root flags and the token flags never read it). On Linux the
   process's initial environment stays readable in `/proc/PID/environ` by the same user.
 - **The file's life.** The `Control` (in `ImageApp`) owns the `ServerToken` and the gate's `AcceptLoop`; the main
   thread drops it when the window closes, which stops the channel and removes the file. Nothing removes it when
   the process is killed, the session ends under it, or a panic aborts the release build (`panic = "abort"`): the
   file then stays until the next run on the same port replaces it (or, with a chosen token, removes it).
-  Nothing calls `std::process::exit` after the channel opens; an exit path added there must drop the `Control`
-  first.
+  When no window opens, `Launch` drops what would have made the app, and the file goes too. Nothing calls
+  `std::process::exit` after the channel opens; an exit path added there must drop the `Control` first.
 - **Idle connections.** An authenticated connection that sends nothing for 600 s is closed by the app without a
   word; `Remote` (the `mcp` bridge) notices and reconnects, with the token, at its next call.
 - **The client.** `mcp --connect PORT` sends `--control-token TOKEN`, else the token in `--control-token-file FILE`,
@@ -138,9 +166,10 @@ refused before connecting). The channel is authenticated with the suite's `craft
   (dev-dependency feature `testing`) for the server's token, the client's lookup, `mcp`'s decision
   (`TestTokenDir::reach_app`, with a free port as the default one) and the isolated child in
   `tests/agent_native.rs`, whose `binary()` is always isolated; the gate's limits are short in tests. The window's
-  own binary is started with `--control` only on the two paths that end before the window (an invalid variable;
-  `--control-token` on a port the test holds, which shows the flag is taken before the variable is looked at),
-  each under a deadline that kills it if it goes on. A channel that opens leads to the window, so the binary's
+  own binary is started with `--control` only on the two paths that end before the window (an invalid variable; a
+  port the test holds, where the app stops before it looks at any token), each under a deadline that kills it if it
+  goes on. A test never starts it with a file or an option it does not have: the parser is tested as a function. A
+  channel that opens leads to the window, so the binary's
   open channel is left to the pass in a window.
 
 `--automation-read-root DIR`/`--automation-write-root DIR` (repeatable,

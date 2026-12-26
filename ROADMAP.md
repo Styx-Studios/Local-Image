@@ -38,7 +38,13 @@ list what changed in each version; this file carries no dates and no promises.
   back to a photo decodes it again; there is no thumbnail grid or cache.
 - The EXIF panel shows a fixed set of camera fields and does not show GPS or arbitrary tags.
 - A JPEG export has no alpha channel; PNG keeps it.
-- The app remembers the language and the theme, not the last folder, the window size or its position.
+- The app remembers the language, the theme and whether to check for updates on start, not the last folder, the
+  window size or its position.
+- An update waits for a clean export being written (up to 5 minutes), an open folder dialog and a reply to an agent.
+  When Windows signs out or shuts down, an export under way gets 2 seconds to finish. Closing the window does not
+  wait for one. An export that is cut leaves the previous copy as it was, but may leave a `.local-image-*.tmp` file
+  beside it.
+- `run`, `commands` and `mcp` take only paths whose names are valid text; the window opens any file name.
 - The control channel's generated token file stays behind when the app is killed or crashes; the next run on the
-  same port replaces it. A token that cannot be set up stops `--control` with a message on stderr, which the
-  Windows build (a GUI program) does not show.
+  same port replaces it. A token that cannot be set up, or an option the app does not have, stops the start with a
+  message on stderr, which the Windows build (a GUI program) does not show in a terminal.

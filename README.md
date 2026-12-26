@@ -27,7 +27,7 @@
   them. The app only reads metadata; it never writes any.
 - Export clean: the image is decoded and written again, so EXIF and every other metadata block are gone. The copy
   is saved next to the original as `name.clean.png`, with the rotation you applied. The original is never
-  modified.
+  modified, and an export that fails leaves the previous one as it was.
 - Videos in the folder are listed (they would otherwise vanish from the sequence) but not decoded: the app opens
   them in the system player and moves on to the next image, when there is one.
 - `Ctrl+K` opens the command palette. Settings hold the language (English, Spanish, Portuguese (Brazil)), the theme
@@ -41,6 +41,8 @@
   its token (no `--control-token`, no `LOCALIMAGE_CONTROL_TOKEN`), `local-image mcp --connect PORT` reads it from
   the file the app wrote for that port, so the same user on the same machine passes nothing by hand. A connection
   left idle for 10 minutes is closed; the bridge reconnects at its next call ([AGENTS.md](AGENTS.md)).
+  `local-image --help` lists every option; one it does not have is an error, and no window opens. A file whose name
+  begins with `-` goes after `--`.
 
 What works, what is missing and what is out of scope is in the [roadmap](ROADMAP.md).
 
@@ -87,8 +89,9 @@ image decoder. HEIC is not read either.
 
 - Your photos never leave the computer. There is no upload or telemetry.
 - On start, and from Settings, the app asks GitHub for the newest release. It downloads and installs one only if you
-  accept. "Check for updates at startup" in Settings turns the check on start off; the manual check stays. The updater verifies the downloaded file against its
-  SHA-256 (GitHub's per-file digest or the release's `SHA256SUMS.txt`) and refuses a file that doesn't match.
+  accept, and not while a clean export is being written. "Check for updates at startup" in Settings turns the check on
+  start off; the manual check stays. The updater verifies the downloaded file against its SHA-256 (GitHub's per-file
+  digest or the release's `SHA256SUMS.txt`) and refuses a file that doesn't match.
 - No AI: there is no assistant, model or key in this app.
 - TLS is pure Rust (rustls with RustCrypto, through the vendored
   [`libs/rustls-rustcrypto`](libs/rustls-rustcrypto/README.md)); no `ring`, `aws-lc` or OpenSSL is in the program
@@ -100,8 +103,10 @@ image decoder. HEIC is not read either.
 
 ## Download
 
-Windows 10/11 (x64): `.msi` per-machine installer or portable `.zip`. Linux (x86_64): `.AppImage`, `.deb`, `.rpm`,
-`.tar.gz` or Arch `.pkg.tar.zst`. All in
+Windows: `.msi` per-machine installer or portable `.zip`. It needs Windows 10 version 1709 or later, 64-bit. Without a
+graphics card that DirectX 12 or OpenGL can use, the window is drawn by the CPU; when nothing can draw it, a message
+says what was tried and where the details are (`graphics.log`, in the settings folder `%APPDATA%\local-image`).
+Linux (x86_64): `.AppImage`, `.deb`, `.rpm`, `.tar.gz` or Arch `.pkg.tar.zst`. All in
 [Releases](https://github.com/Styx-Studios/Local-Image/releases/latest). macOS is not published.
 
 Each release has a `SHA256SUMS.txt` with the SHA-256 of every file. To check a download, compare
