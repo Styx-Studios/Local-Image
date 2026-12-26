@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(there(&["-x.png"]).expect("a file").file, Some(PathBuf::from("-x.png")));
         assert_eq!(there(&["a.png", "-x.png"]).expect("a file").file, Some(PathBuf::from("a.png")));
         assert!(there(&["--x.png"]).unwrap_err().contains("unknown option"));
-        assert!(parse_with(&args(&["-x.png"]), |_| false).unwrap_err().contains("unknown option `-x.png`"));
+        assert!(parse_with(&args(&["-x.png"]), |_| false).unwrap_err().contains("unknown option `-x`"));
         let name = not_text("-x");
         assert_eq!(parse_with(std::slice::from_ref(&name), |_| true).expect("a file").file, Some(PathBuf::from(&name)));
         parse_with(&[name], |_| false).expect_err("no such file");
