@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::catalogue;
 use super::control::channel_name;
-use super::launch::is_option;
+use super::launch::{is_option, roots};
 use super::mcp::{Automation, Backend};
 use super::session::Session;
 
@@ -27,7 +27,7 @@ local-image — Local Image from the command line
 USAGE:
   local-image [--] [FILE]                      open the window, on FILE when it is given (as \"Open with\"
                                                does). After -- everything is a file, also a name that
-                                               begins with -.
+                                               begins with --.
   local-image --control PORT [--control-token TOKEN] [--automation-read-root DIR]... [--automation-write-root DIR]...
                                                open the window with a loopback control channel on PORT
                                                (127.0.0.1, 1 to 65535), for `mcp --connect PORT`. Every
@@ -115,11 +115,25 @@ impl std::fmt::Display for Failure {
 /// The refusal of an argument that `command` does not take: an option by its name alone and anything
 /// else unsaid, as either may carry the control token.
 fn unexpected(command: &str, arg: &str) -> Failure {
-    Failure::Usage(if is_option(arg) && arg != "--" {
-        format!("unknown {command} option `{}` (`local-image --help` lists them)", option_name(arg))
+    if is_option(arg) {
+        Failure::Usage(format!("unknown {command} option `{}` (`local-image --help` lists them)", option_name(arg)))
     } else {
-        format!("`{command}` takes only options (`local-image --help` lists them)")
-    })
+        only_options(command)
+    }
+}
+
+fn only_options(command: &str) -> Failure {
+    Failure::Usage(format!("`{command}` takes only options (`local-image --help` lists them)"))
+}
+
+/// The options of `command`: what comes before `--`, with nothing after it. (Looked at before the
+/// suite's parsers, one of which takes the `--` out and leaves what follows among the options.)
+fn options<'a>(command: &str, args: &'a [String]) -> Result<&'a [String], Failure> {
+    match args.iter().position(|arg| arg == "--") {
+        None => Ok(args),
+        Some(end) if end + 1 == args.len() => Ok(&args[..end]),
+        Some(_) => Err(only_options(command)),
+    }
 }
 
 /// The value after `flag`.
@@ -188,7 +202,7 @@ fn backend(
     args: &[String],
     reach: impl FnOnce(&ChannelName, Option<&str>, ClientTokenFlags) -> Result<Target, ConnectError>,
 ) -> Result<Chosen, Failure> {
-    let (tokens, args) = ClientTokenFlags::take(args.to_vec()).map_err(Failure::Usage)?;
+    let (tokens, args) = ClientTokenFlags::take(options("mcp", args)?.to_vec()).map_err(Failure::Usage)?;
     let (flags, rest) = RootFlags::take(&args).map_err(Failure::Usage)?;
     let mut connect: Option<String> = None;
     let mut headless = false;
@@ -197,14 +211,13 @@ fn backend(
         match arg.as_str() {
             "--connect" => connect = Some(value(&mut it, "--connect needs an address")?.clone()),
             "--headless" => headless = true,
-            "--" if it.len() == 0 => {}
             other => match other.strip_prefix("--connect=") {
                 Some(address) => connect = Some(address.to_string()),
                 None => return Err(unexpected("mcp", other)),
             },
         }
     }
-    let roots = flags.roots()?;
+    let roots = roots(&flags).map_err(Failure::Usage)?;
     if headless && connect.is_some() {
         return Err(Failure::Usage("use either --connect or --headless".into()));
     }
@@ -225,8 +238,8 @@ fn backend(
 
 /// `run [--in FILE] [--cmd ID [--params JSON] | --script FILE|-]…`: a headless script of commands.
 fn batch(args: &[String]) -> Result<(), Failure> {
-    let (flags, rest) = RootFlags::take(args).map_err(Failure::Usage)?;
-    let mut session = Session::new(flags.roots()?);
+    let (flags, rest) = RootFlags::take(options("run", args)?).map_err(Failure::Usage)?;
+    let mut session = Session::new(roots(&flags).map_err(Failure::Usage)?);
     let mut input: Option<String> = None;
     let mut steps: Vec<(String, Value)> = vec![];
     // The step of the `--cmd` just given, which the next `--params` fills.
@@ -262,7 +275,6 @@ fn batch(args: &[String]) -> Result<(), Failure> {
                 steps.extend(parsed.into_iter().map(|c| (c.id, c.params)));
                 params_for = None;
             }
-            "--" if it.len() == 0 => {}
             other => return Err(unexpected("run", other)),
         }
     }
@@ -292,11 +304,10 @@ fn batch(args: &[String]) -> Result<(), Failure> {
 /// `commands [--search TEXT]`: the catalogue as JSON.
 fn commands(args: &[String]) -> Result<(), Failure> {
     let mut search: Option<String> = None;
-    let mut it = args.iter();
+    let mut it = options("commands", args)?.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--search" => search = Some(value(&mut it, "--search needs text")?.clone()),
-            "--" if it.len() == 0 => {}
             other => return Err(unexpected("commands", other)),
         }
     }

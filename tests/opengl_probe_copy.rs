@@ -37,7 +37,8 @@ fn the_copy_that_tries_the_opengl_driver_answers_and_does_nothing_else() {
     let profile = TestTokenDir::new("opengl-probe").expect("temp folder");
     let mut command = Command::new(env!("CARGO_BIN_EXE_local-image"));
     command.arg("--probe-opengl-driver").env_remove("LOCALIMAGE_CONTROL_TOKEN");
-    for variable in ["USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "CRAFT_UPDATE_TEST_DIR"] {
+    for variable in ["USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "CRAFT_UPDATE_TEST_DIR"]
+    {
         command.env(variable, profile.path());
     }
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);

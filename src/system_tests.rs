@@ -64,7 +64,11 @@ fn the_code_that_reaches_the_system_is_not_in_the_test_program() {
     let declared = read("system.rs");
     assert!(declared.contains(LEFT_OUT) && declared.matches("mod real;").count() == 1, "{REAL} is compiled in the tests");
     let double = read("system/double.rs");
-    assert_eq!((double.matches("Updater::new(").count(), double.matches(".with_paths(").count()), (1, 1), "the double's updater has the real folders");
+    assert_eq!(
+        (double.matches("Updater::new(").count(), double.matches(".with_paths(").count()),
+        (1, 1),
+        "the double's updater has the real folders"
+    );
 }
 
 /// The tests that run the program itself do it in one place, away from every folder of the person's.
@@ -82,6 +86,23 @@ fn the_program_runs_isolated_in_the_tests() {
             assert!(started == 0 || text.contains(&format!("\"{variable}\"")), "{}: {variable} is the person's", path.display());
         }
     }
+}
+
+/// The settings stay where every version has kept them (these are the paths of the 0.7.8).
+#[test]
+fn the_settings_folder_is_where_it_has_always_been() {
+    let folder = |appdata: Option<&str>, xdg: Option<&str>, home: Option<&str>| {
+        super::settings_under(appdata.map(Into::into), xdg.map(Into::into), home.map(Into::into))
+    };
+    let roaming = "C:/Users/someone/AppData/Roaming";
+    assert_eq!(folder(Some(roaming), Some("/xdg"), Some("/home/someone")), Path::new("C:/Users/someone/AppData/Roaming/local-image"));
+    assert_eq!(folder(None, Some("/xdg"), Some("/home/someone")), Path::new("/xdg/local-image"));
+    assert_eq!(folder(None, None, Some("/home/someone")), Path::new("/home/someone/.config/local-image"));
+    assert_eq!(folder(None, None, None), Path::new("./.config/local-image"));
+    // Each variable goes to its own place.
+    let real = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(REAL)).expect("a source file");
+    let call = r#"super::settings_under(std::env::var_os("APPDATA"), std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))"#;
+    assert!(real.contains(call), "{REAL}");
 }
 
 /// The updater of a test takes its window lock in a folder of the test's.

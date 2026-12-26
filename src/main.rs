@@ -114,7 +114,7 @@ fn main() -> ExitCode {
     if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
         return ExitCode::from(code);
     }
-    let asked = automation::launch::parse(&args).and_then(|launch| launch.roots.roots().map(|roots| (launch, roots)));
+    let asked = automation::launch::parse(&args).and_then(|launch| automation::launch::roots(&launch.roots).map(|roots| (launch, roots)));
     let (launch, roots) = match asked {
         Ok(asked) => asked,
         Err(e) => return refuse(&e, 2),
@@ -441,7 +441,8 @@ impl ImageApp {
     fn show_export(&mut self, done: Done) {
         match done {
             Done::Export(Ok(dst)) => self.status = tr_fmt("exported: {path}", &[("path", &dst.display().to_string())]),
-            Done::Export(Err(e)) => self.status = format!("⚠ {e}"),
+            // A text of `files.rs` has a translation; the system's come in its language.
+            Done::Export(Err(e)) => self.status = format!("⚠ {}", i18n::tr_text(&e)),
             // An export's channel carries nothing else.
             Done::List(_) | Done::Decode { .. } | Done::Exif(_) => {}
         }

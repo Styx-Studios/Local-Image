@@ -4,6 +4,15 @@ use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+// What the errors say when it is not the system that speaks. The interface shows them through `i18n::tr_text`.
+pub const IN_USE: &str = "another program is using the file, and it was left as it was";
+pub const READ_ONLY: &str = "the file is read-only";
+pub const SETTINGS_BUSY: &str = "another window is writing the settings";
+
+/// The waits between the tries at a file that another program holds for a moment (an antivirus, an indexer).
+const WAITS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
 
 /// Writes `path` through a temporary file in the same folder, which takes its place only once it is whole and on the
 /// disk: a failure halfway leaves the file that was there as it was, and no other. `write` gets the temporary path.
@@ -13,12 +22,13 @@ pub fn replace(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<(
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     // A rename would pass over the protection of the file, depending on the system.
     if fs::metadata(&path).is_ok_and(|file| file.permissions().readonly()) {
-        return Err(Error::new(ErrorKind::PermissionDenied, "the file is read-only"));
+        return Err(Error::new(ErrorKind::PermissionDenied, READ_ONLY));
     }
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let temporary = path.with_file_name(format!(".local-image-{}-{count}.tmp", std::process::id()));
-    let written =
-        write(&temporary).and_then(|()| File::options().write(true).open(&temporary)?.sync_all()).and_then(|()| fs::rename(&temporary, &path));
+    let written = write(&temporary)
+        .and_then(|()| File::options().write(true).open(&temporary)?.sync_all())
+        .and_then(|()| rename(&temporary, &path, std::thread::sleep));
     if written.is_err()
         && let Err(left) = fs::remove_file(&temporary)
         && left.kind() != ErrorKind::NotFound
@@ -27,6 +37,25 @@ pub fn replace(path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<(
         let _ = writeln!(std::io::stderr(), "local-image: {} was left behind: {left}", temporary.display());
     }
     written
+}
+
+/// [`fs::rename`], tried again after each of [`WAITS`] while another program has one of the two files open: Windows
+/// refuses it then.
+fn rename(from: &Path, to: &Path, mut wait: impl FnMut(Duration)) -> Result<()> {
+    for pause in WAITS {
+        match fs::rename(from, to) {
+            Err(e) if is_held(&e, to) => wait(pause),
+            done => return done,
+        }
+    }
+    fs::rename(from, to).map_err(|e| if is_held(&e, to) { Error::new(ErrorKind::ResourceBusy, IN_USE) } else { e })
+}
+
+/// Whether Windows says that a file is open elsewhere: access denied, or a sharing violation. (Over a folder the
+/// access is denied as well, and waiting changes nothing.)
+fn is_held(e: &Error, to: &Path) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows) && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) && !to.is_dir()
 }
 
 #[cfg(test)]
@@ -68,6 +97,50 @@ mod tests {
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&file).unwrap(), "kept");
         assert_eq!(names(&folder), ["a.txt"]);
+    }
+
+    /// A file open in another program is waited for; when it stays open, it keeps its content, the error says why, and
+    /// no temporary file is left.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_open_elsewhere_is_replaced_when_it_is_let_go() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let folder = crate::scratch::folder("held");
+        let (file, new) = (folder.join("a.txt"), folder.join("new.txt"));
+        fs::write(&file, "old").unwrap();
+        let hold = || File::options().read(true).share_mode(FILE_SHARE_READ).open(&file).unwrap();
+
+        let held = hold();
+        let refused = replace(&file, |to| fs::write(to, "new")).unwrap_err();
+        assert_eq!((refused.kind(), refused.to_string().as_str()), (ErrorKind::ResourceBusy, IN_USE));
+        drop(held);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old");
+        assert_eq!(names(&folder), ["a.txt"]);
+
+        fs::write(&new, "new").unwrap();
+        let mut held = Some(hold());
+        let mut waited = 0;
+        rename(&new, &file, |_| {
+            waited += 1;
+            if waited == 2 {
+                drop(held.take());
+            }
+        })
+        .unwrap();
+        assert_eq!((waited, fs::read_to_string(&file).unwrap().as_str()), (2, "new"));
+    }
+
+    /// What this module says is in both catalogs.
+    #[test]
+    fn every_message_is_translated() {
+        for code in ["pt-br", "es"] {
+            crate::i18n::set_language(code);
+            for text in [IN_USE, READ_ONLY, SETTINGS_BUSY] {
+                assert_ne!(crate::i18n::tr_text(text), text, "{code}");
+            }
+        }
+        crate::i18n::set_language("en");
     }
 
     #[cfg(unix)]

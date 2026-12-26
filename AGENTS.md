@@ -66,11 +66,14 @@ changing anything:** the rules below are the summary, not the whole.
   roots: `Launch` runs it once at most, and drops it, with the channel and its token file, when no window opens
 - Command line: `src/automation/launch.rs` (the window) and `src/automation/cli.rs` (`mcp`, `run`, `commands`, help).
   Arguments are `OsString`: a file name need not be text. What begins with `-` is an option until `--`; one the app
-  does not have is exit code 2 and no window, told by `control_auth::option_name`. No message repeats a value, which
-  may be the control token
+  does not have is exit code 2 and no window (a single `-` first looks for a file of that name in the current
+  folder). An unknown option is told by `control_auth::option_name`, and a stray argument, a port, a token, `--params`
+  or a root that begins with `-` without repeating it: it may be the control token. A folder that can't be a root, and
+  the file or command id that `run` could not use, are repeated
 - `config.json` is written by `prefs::Store`: only what changed in this window, over what the file has now, under
   `config.lock`, through `files::replace` (temporary file in the same folder and rename; the clean export uses it
-  too). A failed save is told once, stays pending and is tried by the next one
+  too; it tries again for a moment when another program holds the file). What this version doesn't know in the file
+  (a field, a theme, a language) stays there until that choice is changed. A failed save is told once, stays pending and is tried by the next one
 - Closing: the updater closes the app without asking, so its card is drawn by `update_step` with
   `show_if(ctx, !self.work_in_progress())`. Anything new that a close would cut goes into `work_in_progress`, with a
   test in `src/ui_tests/closing.rs`; today: an export being written (5 minutes at most), the folder dialog, a reply of

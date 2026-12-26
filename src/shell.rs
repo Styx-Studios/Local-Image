@@ -23,7 +23,8 @@ impl ImageApp {
             Ok(()) => self.save_failed = false,
             Err(e) => {
                 if !std::mem::replace(&mut self.save_failed, true) {
-                    self.status = format!("⚠ {}", tr_fmt("the settings could not be saved: {reason}", &[("reason", &e.to_string())]));
+                    self.status =
+                        format!("⚠ {}", tr_fmt("the settings could not be saved: {reason}", &[("reason", crate::i18n::tr_text(&e.to_string()))]));
                     // The footer is where it is read.
                     self.chrome = true;
                 }

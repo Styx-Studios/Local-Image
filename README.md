@@ -42,7 +42,7 @@
   the file the app wrote for that port, so the same user on the same machine passes nothing by hand. A connection
   left idle for 10 minutes is closed; the bridge reconnects at its next call ([AGENTS.md](AGENTS.md)).
   `local-image --help` lists every option; one it does not have is an error, and no window opens. A file whose name
-  begins with `-` goes after `--`.
+  begins with `--` goes after `--`.
 
 What works, what is missing and what is out of scope is in the [roadmap](ROADMAP.md).
 

@@ -4,14 +4,9 @@ use std::path::PathBuf;
 
 use craft_update::updater::Updater;
 
-/// The app's settings folder: `%APPDATA%\local-image` on Windows, `$XDG_CONFIG_HOME/local-image` or
-/// `~/.config/local-image` elsewhere.
+/// The app's settings folder.
 pub fn settings_folder() -> PathBuf {
-    let folder = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    folder("APPDATA")
-        .or_else(|| folder("XDG_CONFIG_HOME"))
-        .unwrap_or_else(|| folder("HOME").unwrap_or_else(|| ".".into()).join(".config"))
-        .join(crate::APP_ID)
+    super::settings_under(std::env::var_os("APPDATA"), std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
 }
 
 /// The updater of the app: GitHub, and the person's folder of downloads with its `window.lock`.

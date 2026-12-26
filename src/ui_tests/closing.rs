@@ -124,7 +124,12 @@ fn an_update_waits_for_the_reply_to_an_agent() {
         assert!(Instant::now() < deadline, "the request never arrived");
         std::thread::sleep(Duration::from_millis(2));
     }
-    app.pump_control(&egui::Context::default());
+    // It counts from its arrival, a moment before the window can see it.
+    while !agent.is_finished() {
+        assert!(Instant::now() < deadline, "the request was never answered");
+        app.pump_control(&egui::Context::default());
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(agent.join().expect("the agent")["backend"], "window");
     while !update_step(&mut app, Action::None).0 {
         assert!(Instant::now() < deadline, "the reply was written, and still holds the update");
@@ -210,6 +215,18 @@ fn the_end_of_the_session_saves_a_choice_that_could_not_be_saved() {
     assert!(!file.exists(), "the session goes on");
     app.before_the_session_ends(SessionEndPhase::Query);
     assert_eq!(Prefs::load_from(&file).mode(), ThemeMode::Light);
+}
+
+/// What the window tells the app goes on to it.
+#[test]
+fn the_window_tells_the_app_that_the_session_ends() {
+    let mut app = english("session-window");
+    app.prefs.language = "es".into();
+    let file = app.store.file().to_path_buf();
+    eframe::App::on_session_end(&mut app, &eframe::SessionEnding::new(SessionEndPhase::Cancelled));
+    assert!(!file.exists());
+    eframe::App::on_session_end(&mut app, &eframe::SessionEnding::new(SessionEndPhase::Ending));
+    assert_eq!(Prefs::load_from(&file).language, "es");
 }
 
 /// An export under way gets a moment to end, and no more than that.

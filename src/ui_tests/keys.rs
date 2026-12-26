@@ -5,8 +5,7 @@ use egui::{Key, Modifiers};
 use super::closing::a_release;
 use super::*;
 
-const SHORTCUTS: [Key; 8] =
-    [Key::F, Key::R, Key::OpenBracket, Key::CloseBracket, Key::C, Key::I, Key::ArrowLeft, Key::ArrowRight];
+const SHORTCUTS: [Key; 8] = [Key::F, Key::R, Key::OpenBracket, Key::CloseBracket, Key::C, Key::I, Key::ArrowLeft, Key::ArrowRight];
 
 /// What a shortcut of the viewer changes: the state, and what the window is asked for.
 #[derive(Debug, PartialEq)]

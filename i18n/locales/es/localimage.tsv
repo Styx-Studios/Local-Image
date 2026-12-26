@@ -62,3 +62,6 @@
 	To choose the graphics by hand, set the environment variable WGPU_BACKEND to one of {backends} and open {app} again.	Para elegir los gráficos a mano, asigne a la variable de entorno WGPU_BACKEND uno de estos valores: {backends}. Después abra {app} de nuevo.
 	The environment variable WGPU_BACKEND chose these graphics, so nothing else was tried. Remove it and open {app} again.	La variable de entorno WGPU_BACKEND eligió estos gráficos, así que no se intentó nada más. Quítela y abra {app} de nuevo.
 	The details are in this file:	Los detalles están en este archivo:
+	another program is using the file, and it was left as it was	otro programa está usando el archivo, que quedó como estaba
+	the file is read-only	el archivo es de solo lectura
+	another window is writing the settings	otra ventana está guardando los ajustes

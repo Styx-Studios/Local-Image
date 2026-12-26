@@ -3,9 +3,9 @@
 //! that confine what its control channel may touch.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use craft_mcp::automation::RootFlags;
+use craft_mcp::automation::{RootFlags, Roots};
 use craft_mcp::control_auth::{Token, option_name, take_token_flag};
 
 /// What the window was started with.
@@ -27,14 +27,29 @@ pub fn is_option(arg: &str) -> bool {
     arg.len() > 1 && arg.starts_with('-')
 }
 
+/// The roots of `flags`. What begins with `-` is no folder but the next option, whose flag had none, and is not
+/// repeated: its value may be the control token.
+pub fn roots(flags: &RootFlags) -> Result<Option<Roots>, String> {
+    if flags.read.iter().chain(&flags.write).any(|folder| folder.starts_with('-')) {
+        return Err("--automation-read-root and --automation-write-root need a folder (`./-name` for one that begins with `-`)".into());
+    }
+    flags.roots()
+}
+
 /// Parse the window's arguments. The root flags and `--control-token` are the suite's (they may
 /// come before or after `--control`, and as `--flag=VALUE`), so one client configuration works in
 /// every app of the suite.
 ///
 /// What begins with `-` is an option, and one the app does not have is refused: taken for a file, it
-/// would open a window. After `--` everything is a file. A file's name need not be valid text. No
-/// error repeats a value: one in the wrong place may be the control token.
+/// would open a window. (With a single `-`, a file of that name in the current folder is that file.)
+/// After `--` everything is a file. A file's name need not be valid text. No error here repeats a
+/// value: one in the wrong place may be the control token.
 pub fn parse(args: &[OsString]) -> Result<Launch, String> {
+    parse_with(args, Path::is_file)
+}
+
+/// [`parse`], where `is_file` says whether a path is a file.
+fn parse_with(args: &[OsString], is_file: impl Fn(&Path) -> bool) -> Result<Launch, String> {
     let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     let (options, files) = args.split_at(end);
     // The suite's flags are taken out of text. A name that is not text goes among them as its place,
@@ -43,7 +58,7 @@ pub fn parse(args: &[OsString]) -> Result<Launch, String> {
     for (n, arg) in options.iter().enumerate() {
         typed.push(match arg.to_str() {
             Some(text) => text.to_owned(),
-            None if arg.as_encoded_bytes().starts_with(b"-") => {
+            None if arg.as_encoded_bytes().starts_with(b"--") || (arg.as_encoded_bytes().starts_with(b"-") && !is_file(Path::new(arg))) => {
                 return Err(format!("`{}` is not valid text", option_name(&arg.to_string_lossy())));
             }
             None => format!("\0{n}"),
@@ -63,6 +78,7 @@ pub fn parse(args: &[OsString]) -> Result<Launch, String> {
             "--control" => control = Some(port(it.next().ok_or("--control needs a port")?)?),
             other if is_option(other) => match other.strip_prefix("--control=") {
                 Some(inline) => control = Some(port(inline)?),
+                None if !other.starts_with("--") && is_file(Path::new(other)) => file = file.or_else(|| Some(PathBuf::from(other))),
                 None => return Err(format!("unknown option `{}` (`local-image --help` lists them)", option_name(other))),
             },
             // A second file is left out: the window shows one at a time, and the first is what was asked for.
@@ -197,11 +213,38 @@ mod tests {
         assert_eq!((launch.control, launch.token.is_some(), launch.file), (Some(7979), false, Some(PathBuf::from("--control-token"))));
     }
 
+    /// With one dash, a file that is there is opened; an option of the app, or anything with two, is never a file.
+    #[test]
+    fn a_file_whose_name_begins_with_one_dash_is_opened_when_it_is_there() {
+        let there = |line: &[&str]| parse_with(&args(line), |_| true);
+        assert_eq!(there(&["-x.png"]).expect("a file").file, Some(PathBuf::from("-x.png")));
+        assert_eq!(there(&["a.png", "-x.png"]).expect("a file").file, Some(PathBuf::from("a.png")));
+        assert!(there(&["--x.png"]).unwrap_err().contains("unknown option"));
+        assert!(parse_with(&args(&["-x.png"]), |_| false).unwrap_err().contains("unknown option `-x.png`"));
+        let name = not_text("-x");
+        assert_eq!(parse_with(std::slice::from_ref(&name), |_| true).expect("a file").file, Some(PathBuf::from(&name)));
+        parse_with(&[name], |_| false).expect_err("no such file");
+        parse_with(&[not_text("--x")], |_| true).expect_err("two dashes");
+    }
+
+    /// A root flag with no folder takes the next option for one, and doesn't repeat the token in it.
+    #[test]
+    fn a_root_that_begins_with_a_dash_is_not_repeated() {
+        let token = "a-token-the-user-chose-0123456789";
+        for flag in ["--automation-read-root", "--automation-write-root"] {
+            let launch = parse(&args(&["--control=7979", flag, &format!("--control-tokn={token}")])).expect("a folder, so far");
+            let e = roots(&launch.roots).unwrap_err();
+            assert!(e.contains(flag) && !e.contains(token), "{e}");
+        }
+    }
+
     /// A file whose name is not valid text opens as any other; in the place of a value it is an error.
     #[test]
     fn a_file_name_that_is_not_text_is_taken_whole() {
         let name = not_text("photo");
-        for line in [vec![name.clone()], vec![name.clone(), "b.png".into()], vec!["--".into(), name.clone()], vec!["--control=7979".into(), name.clone()]] {
+        for line in
+            [vec![name.clone()], vec![name.clone(), "b.png".into()], vec!["--".into(), name.clone()], vec!["--control=7979".into(), name.clone()]]
+        {
             assert_eq!(parse(&line).expect("a file").file, Some(PathBuf::from(&name)), "{line:?}");
         }
         assert_eq!(parse(&["a.png".into(), name.clone()]).expect("a file").file, Some(PathBuf::from("a.png")));

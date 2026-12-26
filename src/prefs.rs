@@ -5,19 +5,21 @@
 //! Ler é tolerante: arquivo ausente ou ilegível dá o padrão, e os valores gravados pelas versões do piloto (`lab-ui`)
 //! (`"lang": "Pt"`, ids de tema velhos) caem no equivalente — nunca impedem o app de abrir.
 //!
-//! The app can be open more than once over the same file: [`Store`] writes only what changed in its own window.
+//! The app can be open more than once over the same file, and a newer version may have written it: [`Store`] writes
+//! only what changed in its own window, and keeps the rest as it is there.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::i18n;
 
 /// O que o app lembra entre execuções.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Prefs {
     /// `auto` (segue o sistema) ou um código de `i18n::LANGUAGES`. `lang` era o nome no `lab-ui`.
     #[serde(default = "auto_language", alias = "lang")]
@@ -65,7 +67,7 @@ impl Prefs {
     /// Lê o arquivo (ausente ou ilegível = padrão) e normaliza os valores antigos.
     pub fn load_from(path: &Path) -> Self {
         match read(path) {
-            Ok(OnDisk::Prefs(prefs)) => prefs,
+            Ok(OnDisk::Settings(prefs, _)) => prefs,
             Ok(OnDisk::Nothing | OnDisk::Unreadable) | Err(_) => Self::default(),
         }
     }
@@ -82,12 +84,19 @@ impl Prefs {
         self.theme = self.mode().id().to_string();
         self
     }
+
+    /// Each choice under its name in the file.
+    fn fields(&self) -> [(&'static str, Value); 3] {
+        let Self { language, theme, check_updates_at_startup } = self;
+        [("language", language.as_str().into()), ("theme", theme.as_str().into()), ("check_updates_at_startup", (*check_updates_at_startup).into())]
+    }
 }
 
 /// What the file holds.
 enum OnDisk {
     Nothing,
-    Prefs(Prefs),
+    /// The choices, and all the file has as it has it: also what this version doesn't know.
+    Settings(Prefs, Map<String, Value>),
     /// Something that is not the app's settings.
     Unreadable,
 }
@@ -98,7 +107,8 @@ fn read(path: &Path) -> Result<OnDisk> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(OnDisk::Nothing),
         Err(e) => return Err(e),
     };
-    Ok(serde_json::from_slice(&bytes).map_or(OnDisk::Unreadable, |prefs: Prefs| OnDisk::Prefs(prefs.normalized())))
+    let Ok(settings) = serde_json::from_slice::<Map<String, Value>>(&bytes) else { return Ok(OnDisk::Unreadable) };
+    Ok(Prefs::deserialize(&settings).map_or(OnDisk::Unreadable, |prefs| OnDisk::Settings(prefs.normalized(), settings)))
 }
 
 /// How long a save waits for another window that is saving.
@@ -136,8 +146,8 @@ impl Store {
         self.saved != *prefs
     }
 
-    /// Writes the choices of `prefs` that changed in this window; the others stay as the file has them, which may be
-    /// what another window saved. A file that can't be understood is copied to `config.unreadable.json` before it is
+    /// Writes the choices of `prefs` that changed in this window; the rest stays as the file has it: what another
+    /// window saved, a field of a newer version, a theme or a language this one doesn't know. A file that can't be understood is copied to `config.unreadable.json` before it is
     /// written over, and one that can't be read is left alone. After an error everything is still pending: the next
     /// save tries it again.
     pub fn save(&mut self, prefs: &Prefs) -> Result<()> {
@@ -148,26 +158,26 @@ impl Store {
             fs::create_dir_all(dir)?;
         }
         let _saving = self.lock()?;
-        let merged = match read(&self.file)? {
-            OnDisk::Nothing => prefs.clone(),
+        let on_disk = match read(&self.file)? {
+            OnDisk::Settings(_, settings) => Some(settings),
+            OnDisk::Nothing => None,
             OnDisk::Unreadable => {
                 fs::copy(&self.file, self.file.with_extension("unreadable.json"))?;
-                prefs.clone()
-            }
-            OnDisk::Prefs(theirs) => {
-                let base = &self.saved;
-                Prefs {
-                    language: if prefs.language == base.language { theirs.language } else { prefs.language.clone() },
-                    theme: if prefs.theme == base.theme { theirs.theme } else { prefs.theme.clone() },
-                    check_updates_at_startup: if prefs.check_updates_at_startup == base.check_updates_at_startup {
-                        theirs.check_updates_at_startup
-                    } else {
-                        prefs.check_updates_at_startup
-                    },
-                }
+                None
             }
         };
-        let text = serde_json::to_string_pretty(&merged)?;
+        let all = on_disk.is_none();
+        let mut settings = on_disk.unwrap_or_default();
+        for ((name, ours), (_, before)) in prefs.fields().into_iter().zip(self.saved.fields()) {
+            if all || ours != before {
+                if name == "language" {
+                    // Its name in the `lab-ui`: a file with both is not understood.
+                    settings.remove("lang");
+                }
+                settings.insert(name.into(), ours);
+            }
+        }
+        let text = serde_json::to_string_pretty(&settings)?;
         crate::files::replace(&self.file, |to| fs::write(to, text))?;
         self.saved = prefs.clone();
         Ok(())
@@ -183,7 +193,7 @@ impl Store {
                 Ok(()) => return Ok(Some(file)),
                 Err(TryLockError::Error(_)) => return Ok(None),
                 Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => std::thread::sleep(Duration::from_millis(10)),
-                Err(TryLockError::WouldBlock) => return Err(Error::new(ErrorKind::TimedOut, "another window is writing the settings")),
+                Err(TryLockError::WouldBlock) => return Err(Error::new(ErrorKind::TimedOut, crate::files::SETTINGS_BUSY)),
             }
         }
     }
@@ -261,13 +271,49 @@ mod tests {
         assert_eq!(Prefs::load_from(&path), Prefs { theme: "dark".into(), ..both });
     }
 
+    /// What this version doesn't know stays in the file until the person changes that very choice.
+    #[test]
+    fn what_a_newer_version_wrote_is_kept() {
+        let path = scratch("newer");
+        std::fs::write(&path, r#"{"language":"tlh","theme":"sepia","zoom":{"last":2}}"#).expect("a file");
+        let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(&path).expect("the file")).expect("JSON");
+        let mut store = Store::open(path.clone());
+        let mut prefs = store.saved().clone();
+        assert_eq!(prefs, Prefs::default());
+        prefs.check_updates_at_startup = false;
+        store.save(&prefs).expect("saved");
+        let mut expected = serde_json::json!({"language": "tlh", "theme": "sepia", "zoom": {"last": 2}, "check_updates_at_startup": false});
+        assert_eq!(on_disk(), expected);
+        prefs.theme = "dark".into();
+        store.save(&prefs).expect("saved");
+        expected["theme"] = "dark".into();
+        assert_eq!(on_disk(), expected);
+        prefs.language = "es".into();
+        store.save(&prefs).expect("saved");
+        expected["language"] = "es".into();
+        assert_eq!(on_disk(), expected);
+    }
+
+    /// `lang` gives way to `language`, and only when the language changes.
+    #[test]
+    fn the_old_name_of_the_language_goes_with_the_next_choice() {
+        let path = scratch("lang");
+        std::fs::write(&path, r#"{"theme":"dark","lang":"Pt"}"#).expect("a file");
+        let mut store = Store::open(path.clone());
+        store.save(&Prefs::new("pt-br", ThemeMode::Light)).expect("the theme");
+        assert_eq!(Prefs::load_from(&path), Prefs::new("pt-br", ThemeMode::Light));
+        store.save(&Prefs::new("es", ThemeMode::Light)).expect("the language");
+        assert_eq!(Prefs::load_from(&path), Prefs::new("es", ThemeMode::Light));
+        assert!(!std::fs::read_to_string(&path).expect("the file").contains("\"lang\""));
+    }
+
     /// Reading, merging and writing are one step for the other windows: with nothing between them, choices get lost.
     #[test]
     fn windows_that_save_at_the_same_time_lose_nothing() {
         let path = scratch("same-time");
         for round in 0..20 {
             let start = Prefs::new("en", ThemeMode::Light);
-            std::fs::write(&path, serde_json::to_string(&start).expect("JSON")).expect("a file");
+            std::fs::write(&path, r#"{"language":"en","theme":"light"}"#).expect("a file");
             let choices = [
                 Prefs { language: "es".into(), ..start.clone() },
                 Prefs { theme: "dark".into(), ..start.clone() },

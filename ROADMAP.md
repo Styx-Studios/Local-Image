@@ -40,11 +40,13 @@ list what changed in each version; this file carries no dates and no promises.
 - A JPEG export has no alpha channel; PNG keeps it.
 - The app remembers the language, the theme and whether to check for updates on start, not the last folder, the
   window size or its position.
-- An update waits for a clean export being written (up to 5 minutes), an open folder dialog and a reply to an agent.
+- An update waits for a clean export being written (up to 5 minutes), a reply to an agent (up to 10 seconds) and an
+  open folder dialog, for as long as it stays open.
   When Windows signs out or shuts down, an export under way gets 2 seconds to finish. Closing the window does not
   wait for one. An export that is cut leaves the previous copy as it was, but may leave a `.local-image-*.tmp` file
   beside it.
-- `run`, `commands` and `mcp` take only paths whose names are valid text; the window opens any file name.
+- `run`, `commands` and `mcp` take only paths that are valid text. The window opens a file whose name is not, but its
+  folder has to be.
 - The control channel's generated token file stays behind when the app is killed or crashes; the next run on the
   same port replaces it. A token that cannot be set up, or an option the app does not have, stops the start with a
   message on stderr, which the Windows build (a GUI program) does not show in a terminal.

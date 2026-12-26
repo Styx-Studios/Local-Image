@@ -269,7 +269,7 @@ fn an_unknown_option_is_refused_by_its_name_alone() {
         assert!(failure.to_string().contains(&format!("unknown {command} option `--control-tokn`")), "{failure}");
         assert_eq!(failure.code(), 2);
         // Not an option, with or without the end of the options before it.
-        for line in [&[token][..], &["--", token], &["--", "--headless"]] {
+        for line in [&[token][..], &["--", token], &["--", "--headless"], &["--", "--search", "x"], &["--", "--"]] {
             let failure = run(command, line).expect("refused");
             assert!(failure.to_string().contains("takes only options") && !failure.to_string().contains(token), "{failure}");
             assert_eq!(failure.code(), 2);
@@ -280,8 +280,24 @@ fn an_unknown_option_is_refused_by_its_name_alone() {
         assert!(failure.to_string().contains("--params") && !failure.to_string().contains(token), "{failure}");
         assert_eq!(failure.code(), 2);
     }
+    // A root flag with no folder of its own.
+    for command in ["mcp", "run"] {
+        let failure = run(command, &["--automation-read-root", &format!("--control-tokn={token}")]).expect("refused");
+        assert!(failure.to_string().contains("--automation-read-root") && !failure.to_string().contains(token), "{failure}");
+        assert_eq!(failure.code(), 2);
+    }
     assert_eq!(run("run", &["--in"]), Some(Failure::Usage("--in needs a file".into())));
     assert!(!unused.dialed());
+}
+
+/// `--` with nothing after it changes nothing.
+#[test]
+fn the_end_of_the_options_may_be_said() {
+    assert!(commands(&args(&["--search", "nothing has this name", "--"])).is_ok());
+    assert!(batch(&args(&["--"])).is_ok());
+    let tmp = TestTokenDir::new("cli-end").expect("temp folder");
+    let chosen = choose(&tmp, "127.0.0.1:1", &["--headless", "--"]).expect("headless");
+    assert!(chosen.headless_because.is_none());
 }
 
 /// What runs and fails is another exit code than a line that is wrong.
