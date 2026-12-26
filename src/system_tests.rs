@@ -53,7 +53,8 @@ fn the_code_that_reaches_the_system_is_not_in_the_test_program() {
             continue;
         }
         // The files of tests, and the tests at the end of the others.
-        let tests = if name.ends_with("_tests.rs") { text.as_str() } else { text.split_once("mod tests {").map_or("", |(_, tests)| tests) };
+        let whole = name.ends_with("_tests.rs") || name.starts_with("ui_tests/");
+        let tests = if whole { text.as_str() } else { text.split_once("mod tests {").map_or("", |(_, tests)| tests) };
         for (_, line) in code(tests).filter(|(_, line)| !line.contains("Command::new(std::env::current_exe()")) {
             found.extend(NOT_IN_TESTS.iter().filter(|what| line.contains(**what)).map(|what| format!("the tests of {name}: {what}")));
         }

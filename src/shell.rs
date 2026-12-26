@@ -16,9 +16,19 @@ fn shortcut_text(ctx: &egui::Context) -> String {
 }
 
 impl ImageApp {
-    /// Grava o config.json (idioma, tema e a verificação de atualização ao abrir).
-    fn save_prefs(&self) {
-        let _ = self.prefs.save_to(&self.config_file);
+    /// Writes what changed of the language, the theme and the update check. A failure is told once, until a save works
+    /// again: the choice holds in this window, and the next save tries it again.
+    pub(crate) fn save_prefs(&mut self) {
+        match self.store.save(&self.prefs) {
+            Ok(()) => self.save_failed = false,
+            Err(e) => {
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.status = format!("⚠ {}", tr_fmt("the settings could not be saved: {reason}", &[("reason", &e.to_string())]));
+                    // The footer is where it is read.
+                    self.chrome = true;
+                }
+            }
+        }
     }
 
     /// Troca o modo de tema: aplica e grava.

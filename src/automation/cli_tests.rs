@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use craft_mcp::control_auth::testing::TestTokenDir;
+use craft_mcp::control_auth::testing::{TestTokenDir, accept_within};
 use craft_mcp::control_auth::{AuthLimits, ServerToken, Token};
 
 use super::*;
@@ -25,7 +25,7 @@ fn name() -> ChannelName {
 
 /// `mcp args`, deciding as a user of `tmp` with `default` as the suite's default address.
 fn choose(tmp: &TestTokenDir, default: &str, v: &[&str]) -> Result<Chosen, String> {
-    backend(&args(v), |name, connect, tokens| tmp.reach_app(name, connect, tokens, default, None))
+    backend(&args(v), |name, connect, tokens| tmp.reach_app(name, connect, tokens, default, None)).map_err(|e| e.to_string())
 }
 
 /// The window's channel on a free port, its token generated in `tmp`'s user folder (where an app
@@ -152,7 +152,7 @@ fn without_connect_an_occupant_that_is_not_the_app_is_headless_naming_the_file()
     let default = format!("127.0.0.1:{}", listener.local_addr().expect("local addr").port());
     let file = tmp.child_tokens(&name()).write_for(&listener, &Token::generate().expect("a token")).expect("a token file");
     let other = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("the bridge dials");
+        let (stream, _) = accept_within(&listener, Duration::from_secs(10)).expect("the bridge dials");
         let mut line = String::new();
         BufReader::new(stream.try_clone().expect("clone")).read_line(&mut line).ok();
         let mut stream = stream;
@@ -250,4 +250,67 @@ fn start_the_app_is_said_only_when_nothing_listens() {
     assert!(busy.contains("busy") && !busy.contains(HINT), "{busy}");
     drop(held);
     assert!(!unused.dialed());
+}
+
+/// An option the commands don't have is refused by its name alone, with exit code 2 and nothing run: what comes with
+/// it may be the control token.
+#[test]
+fn an_unknown_option_is_refused_by_its_name_alone() {
+    let token = "a-token-the-user-chose-0123456789";
+    let (tmp, unused) = (TestTokenDir::new("cli-unknown").expect("temp folder"), Silent::new());
+    let run = |command: &str, line: &[&str]| match command {
+        "mcp" => backend(&args(line), |name, connect, tokens| tmp.reach_app(name, connect, tokens, &unused.addr(), None)).err(),
+        "run" => batch(&args(line)).err(),
+        _ => commands(&args(line)).err(),
+    };
+    for command in ["mcp", "run", "commands"] {
+        let glued = format!("--control-tokn={token}");
+        let failure = run(command, &[&glued]).expect("refused");
+        assert!(failure.to_string().contains(&format!("unknown {command} option `--control-tokn`")), "{failure}");
+        assert_eq!(failure.code(), 2);
+        // Not an option, with or without the end of the options before it.
+        for line in [&[token][..], &["--", token], &["--", "--headless"]] {
+            let failure = run(command, line).expect("refused");
+            assert!(failure.to_string().contains("takes only options") && !failure.to_string().contains(token), "{failure}");
+            assert_eq!(failure.code(), 2);
+        }
+    }
+    for line in [&["--cmd", "view.next", "--params", token][..], &["--cmd", "view.next", "--params", "\"a-token-the-user-chose-0123456789\""]] {
+        let failure = run("run", line).expect("refused");
+        assert!(failure.to_string().contains("--params") && !failure.to_string().contains(token), "{failure}");
+        assert_eq!(failure.code(), 2);
+    }
+    assert_eq!(run("run", &["--in"]), Some(Failure::Usage("--in needs a file".into())));
+    assert!(!unused.dialed());
+}
+
+/// What runs and fails is another exit code than a line that is wrong.
+#[test]
+fn a_command_that_fails_is_not_a_wrong_line() {
+    let failure = batch(&args(&["--cmd", "view.next", "--"])).expect_err("no folder is open");
+    assert!(failure.to_string().contains("step 0 (view.next)"), "{failure}");
+    assert_eq!(failure.code(), 1);
+}
+
+#[test]
+fn an_argument_that_is_not_text_is_told_by_its_place() {
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0x61, 0xD800])
+    };
+    #[cfg(not(windows))]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'a', 0xFF])
+    };
+    assert_eq!(text(&["--in".into(), name]), Err(Failure::Usage("argument 3 is not valid text".into())));
+}
+
+/// Only `mcp`, `run`, `commands`, the help and the version leave before the window.
+#[test]
+fn a_file_or_the_channel_is_for_the_window() {
+    for line in [&[][..], &["a.png"], &["--control", "7979"], &["--nope"], &["--", "--help"], &["--", "mcp"]] {
+        assert_eq!(run(&line.iter().map(OsString::from).collect::<Vec<_>>(), None), None, "{line:?}");
+    }
 }

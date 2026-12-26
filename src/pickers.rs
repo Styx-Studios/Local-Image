@@ -34,6 +34,17 @@ impl Pickers {
         self.showing.load(Ordering::SeqCst)
     }
 
+    /// Whether a dialog is open or its answer still waits for the frame: closing the app now would lose it.
+    pub fn pending(&self) -> bool {
+        self.busy() || !self.done.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// As an open dialog leaves it (tests).
+    #[cfg(test)]
+    pub fn pretend_open(&self, open: bool) {
+        self.showing.store(open, Ordering::SeqCst);
+    }
+
     /// Pede uma pasta (`start` opcional = diretório inicial). A resposta sai
     /// em [`Self::take`] num frame posterior; cancelamento = silêncio.
     /// `false` = já há um seletor aberto (ou a thread não subiu).
@@ -46,7 +57,7 @@ impl Pickers {
         let showing = self.showing.clone();
         let done = self.done.clone();
         let ctx = ctx.clone(); // Arc interno: barato; a thread exige 'static
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("file-picker".into())
             .spawn(move || {
                 if let Some(folder) = crate::system::pick_folder(start) {
@@ -55,7 +66,12 @@ impl Pickers {
                 showing.store(false, Ordering::SeqCst);
                 ctx.request_repaint(); // acorda o frame que consome a resposta
             })
-            .is_ok()
+            .is_ok();
+        if !started {
+            // No dialog will ever close: the next request may try again.
+            self.showing.store(false, Ordering::SeqCst);
+        }
+        started
     }
 
     /// Escolhas prontas — o frame que consome limpa a fila.

@@ -19,6 +19,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod automation;
+mod files;
 mod i18n;
 mod img;
 mod live;
@@ -35,13 +36,18 @@ mod scratch;
 #[cfg(test)]
 mod ui_tests;
 
+use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::{Duration, Instant};
 
+use craft_platform::graphics::{FailureText, Launch, OpenGlProbe};
+use craft_update::updater::{Action, Updater};
 use eframe::egui;
 use i18n::{tr, tr_fmt};
-use prefs::Prefs;
+use prefs::{Prefs, Store};
 use ui::{begin_dialog, ghost, line, modal_frame, pill};
 use workarea::fit_to_work_area;
 
@@ -68,15 +74,20 @@ fn load_icon() -> Option<egui::IconData> {
     Some(egui::IconData { width: img.width(), height: img.height(), rgba })
 }
 
-fn main() -> eframe::Result<()> {
-    // The control token's variable leaves the environment first thing, in every mode, so no
+fn main() -> ExitCode {
+    // First of all. Windows: `Launch` may start a copy of this program just to see whether the OpenGL
+    // driver loads; in that copy this ends the process. Whatever came before would run in the copy too.
+    let opengl = craft_platform::graphics::answer_opengl_probe();
+
+    // The control token's variable leaves the environment before anything else, in every mode, so no
     // process the app starts (the system's opener, the updater's helper, the file picker) inherits
     // it; its value goes on by hand: to the window's channel and to `mcp --connect`.
     let token_variable = match automation::control::channel_name() {
         Ok(name) => {
             let value = std::env::var_os(name.env_var());
-            // SAFETY: this is the first statement of `main`, nothing has started a thread yet and no
-            // static of this program starts one, so no other thread reads or writes the environment.
+            // SAFETY: this is the only thread of the process, so no other reads or writes the
+            // environment. No static of this program starts one, and the only thing before this, the
+            // probe, starts one only in the copy, where it ends the process and never returns.
             unsafe { std::env::remove_var(name.env_var()) };
             value
         }
@@ -88,40 +99,32 @@ fn main() -> eframe::Result<()> {
     // `image` — processo inteiro, ANTES de qualquer open/dimensions.
     jxl_image_rs_integration::register_image_decoding_hook();
 
-    // Windows: o helper de update é uma CÓPIA deste programa iniciada com
-    // `--finish-update` (craft_update). Roda ANTES de tudo.
+    // As the system gave them: a file name need not be valid text.
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+
+    // Windows: the update helper is a copy of this program started with `--finish-update`
+    // (craft_update). It does nothing else.
     #[cfg(windows)]
-    if let Some(result) = craft_update::self_update::finish(&craft_update::suite::LOCALIMAGE, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
-        std::process::exit(i32::from(result.is_err()));
+    if let Some(result) = craft_update::self_update::finish(&craft_update::suite::LOCALIMAGE, &args) {
+        return ExitCode::from(u8::from(result.is_err()));
     }
 
-    // A linha de comando (mcp, run, commands): sai antes da janela. O resto é a
-    // janela — um arquivo (o "Abrir com" do Windows), `--control PORT` e as
-    // raízes de automação.
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The command line (mcp, run, commands, the help) leaves before the window. The rest is the
+    // window: a file (the "Open with" of Windows), `--control PORT` and the automation roots.
     if let Some(code) = automation::cli::run(&args, token_variable.clone()) {
-        std::process::exit(code);
+        return ExitCode::from(code);
     }
-    let launch = match automation::launch::parse(&args) {
-        Ok(launch) => launch,
-        Err(e) => {
-            eprintln!("local-image: {e}");
-            std::process::exit(2);
-        }
-    };
-    let roots = match launch.roots.roots() {
-        Ok(roots) => roots,
-        Err(e) => {
-            eprintln!("local-image: {e}");
-            std::process::exit(2);
-        }
+    let asked = automation::launch::parse(&args).and_then(|launch| launch.roots.roots().map(|roots| (launch, roots)));
+    let (launch, roots) = match asked {
+        Ok(asked) => asked,
+        Err(e) => return refuse(&e, 2),
     };
     // The control channel (agents, scripts).
     // It listens on loopback before the window, so a taken port or a token that cannot be set up
     // fails here and not in the middle of use. The token: `--control-token`, else the variable taken
-    // above, else a generated one written for the port. The `Control` lives in the app's state; its
-    // drop on the way out stops the channel and removes the token file (no `std::process::exit`
-    // follows).
+    // above, else a generated one written for the port. The `Control` goes with `creator` to the
+    // app's state; its drop on the way out, whether a window opened or not, stops the channel and
+    // removes the token file (no `std::process::exit` follows).
     let control = match launch.control.map(|port| automation::control::Control::start(port, launch.token, token_variable)) {
         None => None,
         Some(Ok(control)) => {
@@ -136,21 +139,17 @@ fn main() -> eframe::Result<()> {
             };
             Some(control)
         }
-        Some(Err(e)) => {
-            eprintln!("local-image: {e}");
-            std::process::exit(1);
-        }
+        Some(Err(e)) => return refuse(&e, 1),
     };
 
-    let config_file = system::settings_folder().join("config.json");
-    let prefs = Prefs::load_from(&config_file);
-    i18n::set_language(&prefs.language);
+    let settings = system::settings_folder();
+    let store = Store::open(settings.join("config.json"));
 
     // "Abrir com" do Windows manda o caminho como primeiro arg.
     // canonicalize normaliza o casing/curto-caminho (o match com a listagem
     // depende disso); strip_verbatim tira o `\\?\` que o canonicalize devolve —
     // sem ele o prefixo vaza no rodapé e no breadcrumb.
-    let initial_file = launch.file.and_then(|p| p.canonicalize().ok()).map(|p| PathBuf::from(img::strip_verbatim(&p.to_string_lossy())));
+    let initial_file = launch.file.and_then(|p| p.canonicalize().ok()).map(|p| img::strip_verbatim_path(&p));
 
     // "Abrir com" = janela no tamanho REAL da imagem (header only — sem
     // decode). ppp ainda é desconhecido aqui (points ≈ px em 100%); o
@@ -162,27 +161,52 @@ fn main() -> eframe::Result<()> {
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
-    // Before the window exists: on Windows, never Vulkan, and OpenGL only where DirectX 12 has no
-    // usable GPU (see `craft_platform::graphics`).
-    craft_platform::graphics::configure(&mut options);
-    eframe::run_native(
-        APP_ID,
-        options,
-        Box::new(move |cc| {
-            // O carregador de SVG dos ícones da suíte (craft-icons).
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            theme::apply(&cc.egui_ctx, prefs.mode());
-            // Linux: a escolha clara/escura do desktop, que o winit não informa.
-            craft_desktop_theme::follow(&cc.egui_ctx);
-            let opened_with_file = initial_file.is_some();
-            let mut app = ImageApp::new(prefs, config_file, initial_file, opened_with_file, control, roots);
-            // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
-            // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
-            app.check_updates_at_start(&cc.egui_ctx);
-            Ok(Box::new(app))
-        }),
-    )
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    opening(opengl, store.saved(), &settings, control.is_some()).run_to_exit_code(options, creator(store, initial_file, control, roots))
+}
+
+/// Says why no window opens, for the exit code `code`. (Not `eprintln!`: it panics when the write fails.)
+fn refuse(why: &str, code: u8) -> ExitCode {
+    let _ = writeln!(std::io::stderr(), "local-image: {why}");
+    ExitCode::from(code)
+}
+
+/// How the window opens. On Windows: never Vulkan, OpenGL only where DirectX 12 has no usable GPU and its driver
+/// loads in a copy of the app, and a second start when the first finds no graphics. When nothing opens, a message
+/// says so, in the language of the settings: this sets it, for the interface as well. With a control channel a
+/// program opened the app, and the message goes to stderr. The record of the start's graphics goes to `settings`,
+/// the app's settings folder (the app has no log).
+fn opening(opengl: OpenGlProbe, prefs: &Prefs, settings: &Path, automated: bool) -> Launch {
+    i18n::set_language(&prefs.language);
+    // A relative folder (no profile in the environment) would leave the file wherever the app was started from.
+    let record = settings.is_absolute().then(|| settings.join("graphics.log"));
+    Launch::new(APP_ID)
+        .probe_opengl(opengl)
+        .automated(automated)
+        .record_in(record)
+        .failure_text(FailureText::default().translated(|source| i18n::tr_text(source).to_owned()))
+}
+
+/// Makes the app, once there is a window for it. It runs once at most, whatever the number of starts; when no window
+/// opens it is dropped, and the control channel with it.
+fn creator(
+    store: Store,
+    initial_file: Option<PathBuf>,
+    control: Option<automation::control::Control>,
+    roots: Option<craft_mcp::automation::Roots>,
+) -> eframe::AppCreator<'static> {
+    Box::new(move |cc| {
+        // O carregador de SVG dos ícones da suíte (craft-icons).
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, store.saved().mode());
+        // Linux: a escolha clara/escura do desktop, que o winit não informa.
+        craft_desktop_theme::follow(&cc.egui_ctx);
+        let mut app = ImageApp::new(store, initial_file, control, roots);
+        // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
+        // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
+        app.check_updates_at_start(&cc.egui_ctx);
+        Ok(Box::new(app))
+    })
 }
 
 /// Trabalho pesado fora da UI (thread de decode).
@@ -227,8 +251,25 @@ fn spawn_job(job: Job, tx: Sender<Done>) {
     });
 }
 
+/// How long an export holds an update: one that never ends (a folder of the network that is gone) must not hold it for
+/// ever.
+const EXPORT_LIMIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long the end of the Windows session waits for the exports, out of the 5 seconds the system gives.
+const EXPORT_GRACE: Duration = Duration::from_secs(2);
+
+/// An export being written.
+struct Export {
+    done: Receiver<Done>,
+    since: Instant,
+}
+
 struct ImageApp {
     prefs: Prefs,
+    /// Where the preferences are saved.
+    store: Store,
+    /// The last save failed, and the person was told.
+    save_failed: bool,
     dir: String,
     files: Vec<PathBuf>,
     idx: Option<usize>,
@@ -236,7 +277,9 @@ struct ImageApp {
     /// trocou de textura (sem cache infinito: RAM manda).
     tex: Option<(PathBuf, egui::TextureHandle)>,
     exif: Option<Vec<(&'static str, String)>>,
-    /// Canal geral: List / Exif / Export.
+    /// The exports being written. Each has a channel of its own: the next file's EXIF takes the place of `rx`.
+    exports: Vec<Export>,
+    /// Canal geral: List / Exif.
     rx: Option<Receiver<Done>>,
     /// Canal dedicado do Decode — não pode ser sobrescrito pelo Exif.
     decode_rx: Option<Receiver<Done>>,
@@ -272,14 +315,12 @@ struct ImageApp {
     fs_cover: bool,
     /// Verificação e instalação de atualização (craft_update): check no
     /// arranque/pedido, prompt egui próprio e self-update em thread própria.
-    updater: craft_update::updater::Updater,
+    updater: Updater,
     /// Janela de Configurações (idioma, tema, verificação de atualização ao abrir, Sobre) — a engrenagem e a
     /// paleta abrem (`shell.rs`).
     settings_open: bool,
     /// Paleta de comandos da suíte (lupa e Ctrl+K).
     palette: craft_palette::Palette,
-    /// Onde o config.json é gravado (os testes apontam para uma pasta temporária).
-    config_file: PathBuf,
     /// "Sair" da paleta: o quadro responde com `ViewportCommand::Close`.
     quit: bool,
     /// Zoom pedido pela paleta (fator): o painel central aplica ancorado no centro da imagem.
@@ -292,20 +333,21 @@ struct ImageApp {
 
 impl ImageApp {
     fn new(
-        prefs: Prefs,
-        config_file: PathBuf,
+        store: Store,
         initial_file: Option<PathBuf>,
-        opened_with_file: bool,
         control: Option<automation::control::Control>,
         roots: Option<craft_mcp::automation::Roots>,
     ) -> Self {
         Self {
-            prefs,
+            prefs: store.saved().clone(),
+            store,
+            save_failed: false,
             dir: String::new(),
             files: Vec::new(),
             idx: None,
             tex: None,
             exif: None,
+            exports: Vec::new(),
             rx: None,
             decode_rx: None,
             pickers: pickers::Pickers::default(),
@@ -317,14 +359,13 @@ impl ImageApp {
             show_exif: false,
             rot: 0,
             initial_file: initial_file.clone(),
-            chrome: !opened_with_file,
+            chrome: initial_file.is_none(),
             window_fix: initial_file.as_ref().and_then(|p| image::image_dimensions(p).ok()).map(|(w, h)| [w as f32, h as f32]),
             last_vp: None,
             fs_cover: false,
             updater: system::updater(),
             settings_open: false,
             palette: craft_palette::Palette::default(),
-            config_file,
             quit: false,
             zoom_request: None,
             control,
@@ -364,8 +405,9 @@ impl ImageApp {
     /// Exporta a imagem atual re-encodada, sem EXIF (ao lado do original).
     fn export_clean(&mut self) {
         if let Some(p) = self.current() {
-            let p = p.clone();
-            self.request(Job::Export(p, (self.rot % 4) * 90));
+            let (tx, done) = std::sync::mpsc::channel();
+            spawn_job(Job::Export(p.clone(), (self.rot % 4) * 90), tx);
+            self.exports.push(Export { done, since: Instant::now() });
         }
     }
 
@@ -395,7 +437,75 @@ impl ImageApp {
         ctx.request_repaint();
     }
 
-    /// Enfileira um job nos canais genéricos (List / Exif / Export).
+    /// What an export came to, in the footer.
+    fn show_export(&mut self, done: Done) {
+        match done {
+            Done::Export(Ok(dst)) => self.status = tr_fmt("exported: {path}", &[("path", &dst.display().to_string())]),
+            Done::Export(Err(e)) => self.status = format!("⚠ {e}"),
+            // An export's channel carries nothing else.
+            Done::List(_) | Done::Decode { .. } | Done::Exif(_) => {}
+        }
+    }
+
+    /// Takes the exports that ended.
+    fn drain_exports(&mut self) {
+        for export in std::mem::take(&mut self.exports) {
+            match export.done.try_recv() {
+                Ok(done) => self.show_export(done),
+                Err(TryRecvError::Empty) => self.exports.push(export),
+                // Its thread panicked and will never answer (a release build ends the whole app there).
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+    }
+
+    /// Whether closing the app now would cut something the person or an agent started: an export being written, the
+    /// folder dialog, a reply of the control channel. An update waits for it. The path typed in the footer is quick to
+    /// type again, and a choice that could not be saved could wait for ever: neither counts.
+    fn work_in_progress(&self) -> bool {
+        self.exports.iter().any(|export| export.since.elapsed() < EXPORT_LIMIT)
+            || self.pickers.pending()
+            || self.control.as_ref().is_some_and(automation::control::Control::is_answering)
+    }
+
+    /// The update card for this frame (`show` is [`Updater::show_if`]), and what it asks for. The close goes through
+    /// the window (`ViewportCommand::Close`): the updater's helper installs and starts the app again once it is gone.
+    fn update_step(&mut self, ctx: &egui::Context, show: impl FnOnce(&mut Updater, &egui::Context, bool) -> Action) {
+        let can_close = !self.work_in_progress();
+        match show(&mut self.updater, ctx, can_close) {
+            Action::None => {}
+            Action::OpenUrl(url) => {
+                // The page of the release, for an installation that doesn't update itself (a loose zip).
+                if let Err(e) = system::open(&url) {
+                    self.status = format!("⚠ {e}");
+                }
+            }
+            Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
+    }
+
+    /// Windows is signing out or shutting down, and may end the process as soon as `Ending` is handled. What could
+    /// still be lost is a choice whose save had failed, tried once more, and an export under way, which gets a moment
+    /// to end (its thread needs nothing of this one; cut, it leaves the export that was there). Nothing is asked.
+    fn before_the_session_ends(&mut self, phase: eframe::SessionEndPhase) {
+        if phase == eframe::SessionEndPhase::Cancelled {
+            return;
+        }
+        self.save_prefs();
+        if phase == eframe::SessionEndPhase::Ending {
+            let started = Instant::now();
+            for export in std::mem::take(&mut self.exports) {
+                match export.done.recv_timeout(EXPORT_GRACE.saturating_sub(started.elapsed())) {
+                    Ok(done) => self.show_export(done),
+                    Err(RecvTimeoutError::Timeout) => self.exports.push(export),
+                    // As in `drain_exports`.
+                    Err(RecvTimeoutError::Disconnected) => {}
+                }
+            }
+        }
+    }
+
+    /// Enfileira um job nos canais genéricos (List / Exif).
     fn request(&mut self, job: Job) {
         let (tx, rx) = std::sync::mpsc::channel();
         spawn_job(job, tx);
@@ -648,12 +758,15 @@ impl ImageApp {
             }
         }
 
-        // Ctrl+K: a paleta (o Image não dá outro uso ao atalho).
-        if craft_palette::Palette::shortcut_pressed(ctx) {
+        // Under a modal (the update card, the Settings, any other) the app reads no key: the keyboard is the modal's.
+        // `craft-update` already keeps the keys of its card, and this doesn't count on it.
+        let modal = ctx.memory(|m| m.top_modal_layer()).is_some();
+        // Ctrl+K: the palette. Not over a modal.
+        if !modal && craft_palette::Palette::shortcut_pressed(ctx) {
             self.palette.toggle();
         }
-        // Com as Configurações ou a paleta abertas, os atalhos do viewer ficam quietos (Esc e setas são delas).
-        let overlay = self.settings_open || self.palette.is_open();
+        // With the palette open the viewer's shortcuts stay quiet too (it is no modal, and Esc and the arrows are its).
+        let overlay = modal || self.settings_open || self.palette.is_open();
 
         // Atalhos de LETRA só fora de campo de texto (o rodapé tem o
         // caminho da pasta: digitar "f" não pode disparar tela cheia).
@@ -729,18 +842,15 @@ impl ImageApp {
                         self.initial_file = None;
                     }
                     Done::Exif(entries) => self.exif = Some(entries),
-                    Done::Export(Ok(dst)) => {
-                        self.status = tr_fmt("exported: {path}", &[("path", &dst.display().to_string())]);
-                    }
-                    Done::Export(Err(e)) => self.status = format!("⚠ {e}"),
-                    // Decode viaja só no canal dedicado (`decode_rx`).
-                    Done::Decode { .. } => {}
+                    // These have channels of their own (`decode_rx`, `exports`).
+                    Done::Decode { .. } | Done::Export(_) => {}
                 }
             }
             if matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)) {
                 self.rx = None;
             }
         }
+        self.drain_exports();
         // Canal dedicado do decode (não compartilhado com Exif). O
         // resultado SÓ entra se ainda for a imagem atual — navegação
         // rápida tinha race: o decode antigo chegava atrasado e
@@ -788,7 +898,7 @@ impl ImageApp {
         // genérico (rx) agendava: se o Exif terminasse antes do decode, o
         // app ficava idle e a imagem só aparecia quando o usuário movia
         // o mouse — o "às vezes demora" do viewer.
-        if self.rx.is_some() || self.decode_rx.is_some() {
+        if self.rx.is_some() || self.decode_rx.is_some() || !self.exports.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
 
@@ -1136,26 +1246,14 @@ impl ImageApp {
         self.settings_modal(ctx);
         self.palette_ui(ctx);
 
-        // Prompt de update (craft_update): por cima de tudo. "Atualizar e
-        // reiniciar" pede o fechamento pelo caminho limpo (ViewportCommand::
-        // Close) — o helper do craft_update instala e relança depois que o
-        // app sai.
-        match self.updater.show(ctx) {
-            craft_update::updater::Action::None => {}
-            craft_update::updater::Action::OpenUrl(url) => {
-                // The page of the release, for an installation that doesn't update itself (a loose zip).
-                if let Err(e) = system::open(&url) {
-                    self.status = format!("⚠ {e}");
-                }
-            }
-            craft_update::updater::Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-        }
+        // The update card, over everything.
+        self.update_step(ctx, Updater::show_if);
 
         // Repaint de novo no FIM: este `ui()` roda antes do próximo dreno, e
         // um job que chegou durante o desenho só seria visto no frame
         // seguinte. Sem este segundo agendamento o app idle ficava parado até
         // o mouse se mexer.
-        if self.rx.is_some() || self.decode_rx.is_some() {
+        if self.rx.is_some() || self.decode_rx.is_some() || !self.exports.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
     }
@@ -1165,11 +1263,70 @@ impl eframe::App for ImageApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
     }
+
+    fn on_session_end(&mut self, ending: &eframe::SessionEnding) {
+        self.before_the_session_ends(ending.phase);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The copy of the app that tries the OpenGL driver runs `main` down to that line, so nothing may come before it.
+    #[test]
+    fn main_answers_the_opengl_probe_first() {
+        assert_eq!(craft_platform::graphics::main_answers_first(include_str!("main.rs")), Ok(()));
+    }
+
+    /// Every line of the message of a window that never opens is in both catalogs.
+    #[test]
+    fn the_message_of_a_window_that_never_opens_is_translated() {
+        for code in i18n::LANGUAGES {
+            i18n::set_language(code);
+            let _ = FailureText::default().translated(|source| {
+                assert!(code == "en" || i18n::tr_text(source) != source, "{code}: no translation of {source:?}");
+                String::new()
+            });
+        }
+        i18n::set_language("en");
+    }
+
+    /// The language of the settings holds before there is a window, for that message and for the first frame, and
+    /// the automatic one is the system's. The record goes to the settings folder, and nowhere without one.
+    #[test]
+    fn the_window_opens_in_the_language_of_the_settings() {
+        let folder = scratch::folder("opening");
+        let probe = craft_platform::graphics::answer_opengl_probe;
+        let system = i18n::resolve(i18n::AUTO);
+        for (code, title) in [("pt-br", "O {app} não abriu"), ("es", "{app} no se abrió"), ("en", "{app} could not start")] {
+            let launch = format!("{:?}", opening(probe(), &Prefs::new(code, craft_icons::ThemeMode::System), &folder, true));
+            for part in [title, "graphics.log", "OpenGlProbe", "automated: true"] {
+                assert!(launch.contains(part), "{code}: no {part:?} in {launch}");
+            }
+            if i18n::resolve(code) == system {
+                let auto = format!("{:?}", opening(probe(), &Prefs::default(), &folder, false));
+                assert!(auto.contains(title) && auto.contains("automated: false"), "{auto}");
+            }
+        }
+        let relative = format!("{:?}", opening(probe(), &Prefs::default(), Path::new("local-image"), false));
+        assert!(!relative.contains("graphics.log"), "{relative}");
+        i18n::set_language("en");
+    }
+
+    /// When no window opens, `Launch` drops what would have made the app, and the control channel closes with it: the
+    /// token file goes.
+    #[test]
+    fn a_window_that_never_opens_takes_the_token_file_along() {
+        let tmp = craft_mcp::control_auth::testing::TestTokenDir::new("no-window").expect("temp folder");
+        let limits = craft_mcp::control_auth::AuthLimits::default();
+        let control = automation::control::Control::start_with(0, limits, |listener| tmp.establish(listener, None)).expect("a free port");
+        let file = control.token_file().expect("a generated token").to_path_buf();
+        let creator = creator(Store::open(scratch::folder("no-window").join("config.json")), None, Some(control), None);
+        assert!(file.is_file());
+        drop(creator);
+        assert!(!file.exists());
+    }
 
     fn rect(w: f32, h: f32) -> egui::Rect {
         egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))

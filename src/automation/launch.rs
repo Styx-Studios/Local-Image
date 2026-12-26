@@ -2,10 +2,11 @@
 //! `--control PORT`, the token its clients must send (`--control-token`) and the automation roots
 //! that confine what its control channel may touch.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use craft_mcp::automation::RootFlags;
-use craft_mcp::control_auth::{Token, take_token_flag};
+use craft_mcp::control_auth::{Token, option_name, take_token_flag};
 
 /// What the window was started with.
 #[derive(Debug, Default)]
@@ -21,25 +22,54 @@ pub struct Launch {
     pub roots: RootFlags,
 }
 
+/// Whether `arg` begins with `-` and says more than that.
+pub fn is_option(arg: &str) -> bool {
+    arg.len() > 1 && arg.starts_with('-')
+}
+
 /// Parse the window's arguments. The root flags and `--control-token` are the suite's (they may
 /// come before or after `--control`, and as `--flag=VALUE`), so one client configuration works in
-/// every Craft app. An invalid token is an error that never repeats it.
-pub fn parse(args: &[String]) -> Result<Launch, String> {
-    let (token, args) = take_token_flag(args.to_vec())?;
-    let (roots, rest) = RootFlags::take(&args)?;
+/// every app of the suite.
+///
+/// What begins with `-` is an option, and one the app does not have is refused: taken for a file, it
+/// would open a window. After `--` everything is a file. A file's name need not be valid text. No
+/// error repeats a value: one in the wrong place may be the control token.
+pub fn parse(args: &[OsString]) -> Result<Launch, String> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let (options, files) = args.split_at(end);
+    // The suite's flags are taken out of text. A name that is not text goes among them as its place,
+    // after a NUL, which no argument can have.
+    let mut typed = Vec::with_capacity(options.len());
+    for (n, arg) in options.iter().enumerate() {
+        typed.push(match arg.to_str() {
+            Some(text) => text.to_owned(),
+            None if arg.as_encoded_bytes().starts_with(b"-") => {
+                return Err(format!("`{}` is not valid text", option_name(&arg.to_string_lossy())));
+            }
+            None => format!("\0{n}"),
+        });
+    }
+    let named = |typed: &str| typed.strip_prefix('\0').and_then(|n| options.get(n.parse::<usize>().ok()?)).map(PathBuf::from);
+    let (token, rest) = take_token_flag(typed)?;
+    let (roots, rest) = RootFlags::take(&rest)?;
+    if roots.read.iter().chain(&roots.write).any(|folder| named(folder).is_some()) {
+        return Err("--automation-read-root and --automation-write-root need a folder whose name is valid text".into());
+    }
     let mut file = None;
     let mut control = None;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--control" => control = Some(port(it.next().ok_or("--control needs a port")?)?),
-            other if other.starts_with("--control=") => control = Some(port(other.trim_start_matches("--control="))?),
-            other if other.starts_with("--") => return Err(format!("unknown option `{other}`")),
-            other if file.is_none() => file = Some(PathBuf::from(other)),
-            // A second file: the window shows one at a time; the first is what was asked for.
-            _ => {}
+            other if is_option(other) => match other.strip_prefix("--control=") {
+                Some(inline) => control = Some(port(inline)?),
+                None => return Err(format!("unknown option `{}` (`local-image --help` lists them)", option_name(other))),
+            },
+            // A second file is left out: the window shows one at a time, and the first is what was asked for.
+            other => file = file.or_else(|| Some(named(other).unwrap_or_else(|| PathBuf::from(other)))),
         }
     }
+    let file = file.or_else(|| files.get(1).map(PathBuf::from));
     if control.is_none() && !roots.is_empty() {
         return Err("--automation-read-root and --automation-write-root confine the control channel: start the app with `--control PORT`".into());
     }
@@ -50,19 +80,29 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
 }
 
 fn port(raw: &str) -> Result<u16, String> {
-    let port: u16 = raw.parse().map_err(|_| format!("--control {raw}: a port is 1 to 65535"))?;
-    if port == 0 {
-        return Err(format!("--control {raw}: a port is 1 to 65535"));
-    }
-    Ok(port)
+    raw.parse().ok().filter(|port| *port != 0).ok_or_else(|| "--control needs a port: 1 to 65535".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_string()).collect()
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    /// A file name that is not valid text.
+    fn not_text(before: &str) -> OsString {
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&before.encode_utf16().chain([0xD800]).collect::<Vec<u16>>())
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(before.bytes().chain([0xFF]).collect())
+        }
     }
 
     #[test]
@@ -121,5 +161,58 @@ mod tests {
         }
         let twice = ["--control", "7979", "--control-token", "a-token-the-user-chose-0123456789", "--control-token=another-token-0123456789"];
         assert!(parse(&args(&twice)).unwrap_err().contains("twice"));
+    }
+
+    /// A mistyped option opens no window, and its message has its name alone: what comes with it may be the token.
+    #[test]
+    fn an_unknown_option_is_refused_by_its_name_alone() {
+        let token = "a-token-the-user-chose-0123456789";
+        for (typed, name) in [
+            (format!("--control-tokn={token}"), "`--control-tokn`"),
+            (format!("--control-token:{token}"), "`--control-token`"),
+            ("-x".into(), "`-x`"),
+            ("--nope".into(), "`--nope`"),
+        ] {
+            for line in [vec![typed.as_str()], vec!["a.png", &typed], vec!["--control", "7979", &typed]] {
+                let e = parse(&args(&line)).unwrap_err();
+                assert!(e.contains("unknown option") && e.contains(name) && !e.contains(token), "{e}");
+            }
+        }
+        // The value of `--control`, neither.
+        for line in [vec!["--control", token], vec!["--control=a-token-the-user-chose-0123456789"]] {
+            let e = parse(&args(&line)).unwrap_err();
+            assert!(e.contains("--control needs a port") && !e.contains(token), "{e}");
+        }
+    }
+
+    #[test]
+    fn two_dashes_end_the_options() {
+        let file = |line: &[&str]| parse(&args(line)).expect("a file").file;
+        assert_eq!(file(&["--", "-draft.png"]), Some(PathBuf::from("-draft.png")));
+        assert_eq!(file(&["--", "--control"]), Some(PathBuf::from("--control")));
+        assert_eq!(file(&["a.png", "--", "b.png"]), Some(PathBuf::from("a.png")));
+        assert_eq!(file(&["--"]), None);
+        assert_eq!(file(&["-"]), Some(PathBuf::from("-")), "a `-` alone is a name");
+        let launch = parse(&args(&["--control", "7979", "--", "--control-token"])).expect("a port and a file");
+        assert_eq!((launch.control, launch.token.is_some(), launch.file), (Some(7979), false, Some(PathBuf::from("--control-token"))));
+    }
+
+    /// A file whose name is not valid text opens as any other; in the place of a value it is an error.
+    #[test]
+    fn a_file_name_that_is_not_text_is_taken_whole() {
+        let name = not_text("photo");
+        for line in [vec![name.clone()], vec![name.clone(), "b.png".into()], vec!["--".into(), name.clone()], vec!["--control=7979".into(), name.clone()]] {
+            assert_eq!(parse(&line).expect("a file").file, Some(PathBuf::from(&name)), "{line:?}");
+        }
+        assert_eq!(parse(&["a.png".into(), name.clone()]).expect("a file").file, Some(PathBuf::from("a.png")));
+        for (line, said) in [
+            (vec!["--control".into(), name.clone()], "--control needs a port"),
+            (vec!["--control=7979".into(), "--automation-read-root".into(), name], "valid text"),
+            (vec!["--control=7979".into(), "--control-token".into(), not_text("short")], "--control-token"),
+            (vec![not_text("--control-token=short")], "`--control-token` is not valid text"),
+        ] {
+            let e = parse(&line).unwrap_err();
+            assert!(e.contains(said) && !e.contains("short") && !e.contains('\0'), "{e:?}");
+        }
     }
 }

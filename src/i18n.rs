@@ -60,6 +60,12 @@ pub fn tr(source: &'static str) -> &'static str {
     I18N.t(current(), source)
 }
 
+/// [`tr`] for a text that is not in the app's own code (the message of a window that never opens comes from
+/// `craft-platform`).
+pub fn tr_text(source: &str) -> &str {
+    I18N.t(current(), source)
+}
+
 /// [`tr`] com os `{nome}` preenchidos (`tr_fmt("version {version}", &[("version", "1.0")])`).
 pub fn tr_fmt(source: &'static str, args: &[(&str, &str)]) -> String {
     craft_i18n::fmt(tr(source), args)

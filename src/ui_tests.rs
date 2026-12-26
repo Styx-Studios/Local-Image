@@ -9,7 +9,10 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 
 use crate::ImageApp;
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, Store};
+
+mod closing;
+mod keys;
 
 /// A largura mínima da janela ([`crate::MIN_INNER_SIZE`]): as capturas de revisão e o teste de barra estreita
 /// usam esta largura, e o `with_min_inner_size` não deixa a janela descer abaixo dela.
@@ -24,7 +27,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn app(name: &str, prefs: Prefs) -> ImageApp {
-    ImageApp::new(prefs, scratch(name).join("config.json"), None, false, None, None)
+    ImageApp::new(Store::with(scratch(name).join("config.json"), prefs), None, None, None)
 }
 
 /// Um app com três "fotos" na lista (a segunda aberta) e uma textura própria: a barra mostra o contador, o
@@ -128,7 +131,7 @@ fn the_theme_button_cycles_the_three_modes() {
     click_bar(&mut harness, THEME);
     assert_eq!(harness.state().prefs.mode(), ThemeMode::System);
     // Cada troca foi gravada: o arquivo de teste (nunca o real) guarda o modo atual.
-    let saved = Prefs::load_from(&harness.state().config_file);
+    let saved = Prefs::load_from(harness.state().store.file());
     assert_eq!(saved.mode(), ThemeMode::System);
 }
 
@@ -184,7 +187,7 @@ fn unchecking_the_startup_update_check_turns_it_off() {
     assert_eq!(harness.get_by_label("Check for updates at startup").accesskit_node().data().toggled(), Some(Toggled::False));
     assert!(!harness.state().prefs.check_updates_at_startup);
     // O caminho de gravação é o mesmo do idioma e do tema: o config.json de teste guarda a escolha.
-    let saved = Prefs::load_from(&harness.state().config_file);
+    let saved = Prefs::load_from(harness.state().store.file());
     assert!(!saved.check_updates_at_startup);
     // O "Check for Updates…" continua disponível para a verificação manual.
     harness.get_by_label("Check for Updates…");

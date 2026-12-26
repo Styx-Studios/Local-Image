@@ -5,7 +5,7 @@
 //! Privacidade por construção: qualquer export re-encoda a imagem — EXIF
 //! (GPS, câmera, data) NUNCA sobrevive a um export do local-image.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// "avif" NÃO está aqui de propósito: o crate `image` só decodifica AVIF com a
 /// feature `avif-native` (dav1d, C — contra a filosofia craft de Rust puro);
@@ -49,9 +49,21 @@ pub fn strip_verbatim(s: &str) -> String {
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') { rest.to_string() } else { s.to_string() }
 }
 
-/// `path` without the verbatim prefix, as [`strip_verbatim`] leaves the text (for display).
+/// `path` without the verbatim prefix, as [`strip_verbatim`] leaves the text. A name that is not valid text is kept
+/// as it is: made into text, it would name no file.
 pub fn strip_verbatim_path(path: &Path) -> PathBuf {
-    PathBuf::from(strip_verbatim(&path.to_string_lossy()))
+    if let Some(text) = path.to_str() {
+        return PathBuf::from(strip_verbatim(text));
+    }
+    let mut parts = path.components();
+    match parts.next() {
+        Some(Component::Prefix(prefix)) if let Prefix::VerbatimDisk(disk) = prefix.kind() => {
+            let mut plain = PathBuf::from(format!("{}:", char::from(disk)));
+            plain.push(parts.as_path());
+            plain
+        }
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Lista imagens e vídeos da pasta (ordenados sem diferenciar maiúsculas) —
@@ -149,12 +161,13 @@ pub fn export(src: &Path, dst: &Path, deg: u32, max_side: Option<u32>, jpeg_qual
     };
     let dst = if dst.extension().is_none() { dst.with_extension("jpg") } else { dst.to_path_buf() };
     let ext = dst.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => img.save(&dst).map_err(|e| e.to_string()),
+    // Whole or not at all: a failure halfway leaves the export that was there.
+    crate::files::replace(&dst, |temporary| match ext.as_str() {
+        "png" => img.save_with_format(temporary, image::ImageFormat::Png).map_err(std::io::Error::other),
         // JPEG: qualidade explícita; alpha vira fundo preto.
         _ => {
             let rgb = img.to_rgb8();
-            let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+            let mut out = std::fs::File::create(temporary)?;
             let enc = image::ImageEncoder::write_image(
                 image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, jpeg_quality),
                 rgb.as_raw(),
@@ -162,9 +175,10 @@ pub fn export(src: &Path, dst: &Path, deg: u32, max_side: Option<u32>, jpeg_qual
                 rgb.height(),
                 image::ExtendedColorType::Rgb8,
             );
-            enc.map_err(|e| e.to_string())
+            enc.map_err(std::io::Error::other)
         }
-    }
+    })
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -243,6 +257,45 @@ mod tests {
         export(&d.join("big.png"), &d.join("small.png"), 0, Some(500), 90).unwrap();
         let dec = image::open(d.join("small.png")).unwrap();
         assert_eq!((dec.width(), dec.height()), (500, 250));
+    }
+
+    /// An image no JPEG can hold fails after the file is open: the export that was there stays whole, and nothing is
+    /// left beside it.
+    #[test]
+    fn an_export_that_fails_leaves_the_one_before_it() {
+        let d = tmpdir("exp-fails");
+        let (small, wide, out) = (d.join("small.png"), d.join("wide.png"), d.join("out.jpg"));
+        image::RgbImage::from_pixel(4, 3, image::Rgb([1, 2, 3])).save(&small).unwrap();
+        image::RgbImage::from_pixel(70_000, 1, image::Rgb([1, 2, 3])).save(&wide).unwrap();
+        export(&small, &out, 0, None, 90).unwrap();
+        let before = std::fs::read(&out).unwrap();
+        export(&wide, &out, 0, None, 90).expect_err("a JPEG has 65535 pixels a side at most");
+        assert!(std::fs::read(&out).unwrap() == before, "the export that was there is spoiled");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 3, "a temporary file is left");
+    }
+
+    /// A PNG is not written over the one that was there either: another name of the old file still has its content.
+    #[test]
+    fn a_new_export_takes_the_place_of_the_old_one_whole() {
+        let d = tmpdir("exp-whole");
+        let (one, other, out, held) = (d.join("one.png"), d.join("other.png"), d.join("a.clean.png"), d.join("held.png"));
+        image::RgbImage::from_pixel(4, 3, image::Rgb([1, 2, 3])).save(&one).unwrap();
+        image::RgbImage::from_pixel(5, 6, image::Rgb([1, 2, 3])).save(&other).unwrap();
+        export(&one, &out, 0, None, 90).unwrap();
+        std::fs::hard_link(&out, &held).unwrap();
+        export(&other, &out, 0, None, 90).unwrap();
+        assert_eq!(image::image_dimensions(&out).unwrap(), (5, 6));
+        assert_eq!(image::image_dimensions(&held).unwrap(), (4, 3), "the old export was written over in place");
+    }
+
+    /// The prefix goes also from a path whose name is not valid text, and the name stays what it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_not_text_keeps_its_units() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide = |s: &str| s.encode_utf16().chain([0xD800, u16::from(b'.'), u16::from(b'p')]).collect::<Vec<u16>>();
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&wide(r"\\?\C:\fotos\a")));
+        assert_eq!(strip_verbatim_path(&path).as_os_str().encode_wide().collect::<Vec<u16>>(), wide(r"C:\fotos\a"));
     }
 
     #[test]
