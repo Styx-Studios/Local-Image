@@ -20,14 +20,11 @@ const HEIGHT: f32 = 640.0;
 
 /// Pasta temporária própria do teste (o config.json de teste vai para lá).
 fn scratch(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("local-image-ui-{name}-{nanos}"))
+    crate::scratch::folder(name)
 }
 
 fn app(name: &str, prefs: Prefs) -> ImageApp {
-    let mut app = ImageApp::new(prefs, None, false, None, None);
-    app.config_file = scratch(name).join("config.json");
-    app
+    ImageApp::new(prefs, scratch(name).join("config.json"), None, false, None, None)
 }
 
 /// Um app com três "fotos" na lista (a segunda aberta) e uma textura própria: a barra mostra o contador, o
@@ -139,7 +136,6 @@ fn the_theme_button_cycles_the_three_modes() {
 #[test]
 fn an_old_theme_id_falls_back_to_automatic() {
     let dir = scratch("old-theme");
-    std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("config.json");
     std::fs::write(&file, r#"{"theme":"PunkPrincess","lang":"En"}"#).expect("write config");
     let prefs = Prefs::load_from(&file);
@@ -534,4 +530,14 @@ fn tab_reaches_every_control() {
         }
     }
     assert!(problems.is_empty(), "o Tab não chega em: {problems:#?}");
+}
+
+/// A video goes to the system's player, which a test doesn't have: the double keeps what was asked.
+#[test]
+fn a_video_is_handed_to_the_system_and_the_viewer_moves_on() {
+    let mut app = app_with_image("video", Prefs::new("en", ThemeMode::Dark));
+    app.files[1] = PathBuf::from("b.mp4");
+    app.goto(1);
+    assert_eq!(crate::system::opened(), ["b.mp4"]);
+    assert_eq!(app.idx, Some(2), "the next image is shown");
 }

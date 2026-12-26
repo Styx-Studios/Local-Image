@@ -25,20 +25,23 @@ mod live;
 mod pickers;
 mod prefs;
 mod shell;
+mod system;
 mod theme;
 mod ui;
 mod workarea;
 
 #[cfg(test)]
+mod scratch;
+#[cfg(test)]
 mod ui_tests;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 
 use eframe::egui;
 use i18n::{tr, tr_fmt};
-use prefs::{Prefs, config_dir};
+use prefs::Prefs;
 use ui::{begin_dialog, ghost, line, modal_frame, pill};
 use workarea::fit_to_work_area;
 
@@ -139,7 +142,8 @@ fn main() -> eframe::Result<()> {
         }
     };
 
-    let prefs = Prefs::load_from(&config_dir(APP_ID).join("config.json"));
+    let config_file = system::settings_folder().join("config.json");
+    let prefs = Prefs::load_from(&config_file);
     i18n::set_language(&prefs.language);
 
     // "Abrir com" do Windows manda o caminho como primeiro arg.
@@ -172,58 +176,13 @@ fn main() -> eframe::Result<()> {
             // Linux: a escolha clara/escura do desktop, que o winit não informa.
             craft_desktop_theme::follow(&cc.egui_ctx);
             let opened_with_file = initial_file.is_some();
-            let mut app = ImageApp::new(prefs, initial_file, opened_with_file, control, roots);
+            let mut app = ImageApp::new(prefs, config_file, initial_file, opened_with_file, control, roots);
             // Check de update no arranque: achou release nova, o prompt do updater abre sozinho
             // (craft_update::dialog), a nao ser que a pessoa o tenha desligado nas Configurações.
             app.check_updates_at_start(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
-}
-
-/// Abre `target` (URL ou caminho) no app padrão do sistema — o "abrir com"
-/// do SO. É a base única do `open_url` (Download do prompt do updater) e do
-/// `open_path` (vídeo no player da máquina).
-fn shell_open(target: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{HSTRING, PCWSTR};
-        let verb = HSTRING::from("open");
-        let file = HSTRING::from(target);
-        // ShellExecuteW passes this process's environment on: `main` took the control token out of
-        // it first thing. > 32 = lançou.
-        let res = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-        if res.0 as usize <= 32 {
-            return Err(format!("ShellExecute ao abrir {target}: código {}", res.0 as usize));
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        // The control token never goes to the opener (`main` already took it out of the environment).
-        std::process::Command::new("xdg-open")
-            .arg(target)
-            .env_remove("LOCALIMAGE_CONTROL_TOKEN")
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("xdg-open {target}: {e}"))
-    }
-}
-
-/// Abre a página da release no navegador — ação "Download" do prompt do
-/// updater, para instalações que não se auto-atualizam (zip solto, dev build).
-fn open_url(url: &str) {
-    if let Err(e) = shell_open(url) {
-        eprintln!("update: {e}");
-    }
-}
-
-/// Abre um arquivo no app padrão do sistema — vídeo vai pro player da
-/// máquina (a image crate não decodifica contêiner).
-fn open_path(path: &Path) -> Result<(), String> {
-    shell_open(&path.to_string_lossy())
 }
 
 /// Trabalho pesado fora da UI (thread de decode).
@@ -334,6 +293,7 @@ struct ImageApp {
 impl ImageApp {
     fn new(
         prefs: Prefs,
+        config_file: PathBuf,
         initial_file: Option<PathBuf>,
         opened_with_file: bool,
         control: Option<automation::control::Control>,
@@ -361,10 +321,10 @@ impl ImageApp {
             window_fix: initial_file.as_ref().and_then(|p| image::image_dimensions(p).ok()).map(|(w, h)| [w as f32, h as f32]),
             last_vp: None,
             fs_cover: false,
-            updater: craft_update::updater::Updater::new(&craft_update::suite::LOCALIMAGE, CURRENT_VERSION),
+            updater: system::updater(),
             settings_open: false,
             palette: craft_palette::Palette::default(),
-            config_file: config_dir(APP_ID).join("config.json"),
+            config_file,
             quit: false,
             zoom_request: None,
             control,
@@ -468,7 +428,7 @@ impl ImageApp {
             // primeiro vídeo da pasta); sem imagem à frente, fica no vídeo
             // com o placeholder do painel central.
             if img::is_video(&path) {
-                self.status = match open_path(&path) {
+                self.status = match system::open(&path.to_string_lossy()) {
                     Ok(()) => format!("▶ {}", tr("video — opened in the system player")),
                     Err(e) => format!("⚠ {e}"),
                 };
@@ -1182,7 +1142,12 @@ impl ImageApp {
         // app sai.
         match self.updater.show(ctx) {
             craft_update::updater::Action::None => {}
-            craft_update::updater::Action::OpenUrl(url) => open_url(&url),
+            craft_update::updater::Action::OpenUrl(url) => {
+                // The page of the release, for an installation that doesn't update itself (a loose zip).
+                if let Err(e) = system::open(&url) {
+                    self.status = format!("⚠ {e}");
+                }
+            }
             craft_update::updater::Action::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
 

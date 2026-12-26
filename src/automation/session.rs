@@ -304,9 +304,7 @@ mod tests {
 
     /// A fresh folder with two images and one unrelated file; returns its resolved path.
     fn folder(tag: &str) -> PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("local-image-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::folder(tag);
         for name in ["a.png", "B.jpg"] {
             image::RgbImage::from_pixel(4, 3, image::Rgb([(name.len() as u8) * 40, 10, 90])).save(dir.join(name)).unwrap();
         }
@@ -338,7 +336,6 @@ mod tests {
         assert_eq!(end["position"], 2, "past the last one the viewer stays");
         let back = exec(&mut s, "view.previous", json!({})).unwrap();
         assert_eq!(back["position"], 1);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -351,7 +348,6 @@ mod tests {
         // A folder is not a file, and a text file is not media.
         assert!(exec(&mut s, "file.open", json!({"path": dir})).unwrap_err().contains("is a folder"));
         assert!(exec(&mut s, "file.open", json!({"path": dir.join("notes.txt")})).unwrap_err().contains("not an image or a video"));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -377,7 +373,6 @@ mod tests {
         let turned = exec(&mut s, "file.export_clean", json!({"to": dir.join("turned.png")})).unwrap();
         let size = image::image_dimensions(PathBuf::from(turned["path"].as_str().unwrap_or_default())).unwrap();
         assert_eq!(size, (3, 4));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -399,8 +394,6 @@ mod tests {
         // Inside both, it works.
         exec(&mut s, "file.export_clean", json!({"to": inside.join("ok.png")})).unwrap();
         assert!(inside.join("ok.png").is_file());
-        std::fs::remove_dir_all(inside).ok();
-        std::fs::remove_dir_all(outside).ok();
     }
 
     #[test]
@@ -412,7 +405,6 @@ mod tests {
         let e = exec(&mut s, "file.export_clean", json!({})).unwrap_err();
         assert!(e.contains("write authority is absent"), "{e}");
         assert!(!dir.join("a.clean.png").exists());
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -252,9 +252,7 @@ mod tests {
     }
 
     fn folder(tag: &str) -> std::path::PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("local-image-mcp-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::scratch::folder(tag);
         for name in ["a.png", "b.png"] {
             image::RgbImage::from_pixel(4, 3, image::Rgb([30, 10, 9])).save(dir.join(name)).unwrap();
         }
@@ -300,7 +298,6 @@ mod tests {
         assert!(text_of(&unknown).contains("unknown command"));
         let typo = call(&mut s, 9, "tools/call", json!({"name": "command_run", "arguments": {"id": "view.next", "parms": {}}}));
         assert!(text_of(&typo).contains("unknown argument `parms`"), "{}", text_of(&typo));
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -325,6 +322,5 @@ mod tests {
         let bad = json!({"steps": [{"id": "file.open", "params": {"path": "does-not-exist.png"}}, {"id": "view.next"}]});
         let e = call(&mut s, 3, "tools/call", json!({"name": "command_batch", "arguments": bad}));
         assert!(text_of(&e).contains("step 0 (file.open)"), "{}", text_of(&e));
-        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -41,10 +41,7 @@ impl Pickers {
         if self.busy() {
             return false;
         }
-        let mut dialog = rfd::AsyncFileDialog::new();
-        if let Some(dir) = start.filter(|s| !s.is_empty()) {
-            dialog = dialog.set_directory(dir);
-        }
+        let start = start.filter(|s| !s.is_empty()).map(str::to_owned);
         self.showing.store(true, Ordering::SeqCst);
         let showing = self.showing.clone();
         let done = self.done.clone();
@@ -52,8 +49,8 @@ impl Pickers {
         std::thread::Builder::new()
             .name("file-picker".into())
             .spawn(move || {
-                if let Some(handle) = pollster::block_on(dialog.pick_folder()) {
-                    done.lock().unwrap_or_else(PoisonError::into_inner).push(Picked::Folder(handle.path().to_path_buf()));
+                if let Some(folder) = crate::system::pick_folder(start) {
+                    done.lock().unwrap_or_else(PoisonError::into_inner).push(Picked::Folder(folder));
                 }
                 showing.store(false, Ordering::SeqCst);
                 ctx.request_repaint(); // acorda o frame que consome a resposta

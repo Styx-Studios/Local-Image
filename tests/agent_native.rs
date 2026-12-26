@@ -25,11 +25,17 @@ fn folder(tag: &str) -> TestTokenDir {
     dir
 }
 
-/// The app's own binary, run as a user whose folders are inside `tmp` and without
-/// `LOCALIMAGE_CONTROL_TOKEN`: no test runs it with the user's real profile or variable.
+/// The app's own binary, run as a user whose folders are all inside `tmp` (the token's, the
+/// settings', the updater's), with updates off and without `LOCALIMAGE_CONTROL_TOKEN`: no test runs
+/// it with the user's real profile or variable.
 fn binary(tmp: &TestTokenDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_local-image"));
     tmp.isolate(&mut cmd, &channel());
+    let user = tmp.path().join("user");
+    std::fs::create_dir_all(&user).expect("the folders of the test's user");
+    for variable in ["APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "CRAFT_UPDATE_TEST_DIR"] {
+        cmd.env(variable, &user);
+    }
     cmd
 }
 
