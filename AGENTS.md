@@ -73,7 +73,8 @@ changing anything:** the rules below are the summary, not the whole.
 - `config.json` is written by `prefs::Store`: only what changed in this window, over what the file has now, under
   `config.lock`, through `files::replace` (temporary file in the same folder and rename; the clean export uses it
   too; it tries again for a moment when another program holds the file). What this version doesn't know in the file
-  (a field, a theme, a language) stays there until that choice is changed. A failed save is told once, stays pending and is tried by the next one
+  (a field, a theme, a language) stays there until that choice is changed. A failed save is told once, stays pending
+  and is tried by the next one
 - Closing: the updater closes the app without asking, so its card is drawn by `update_step` with
   `show_if(ctx, !self.work_in_progress())`. Anything new that a close would cut goes into `work_in_progress`, with a
   test in `src/ui_tests/closing.rs`; today: an export being written (5 minutes at most), the folder dialog, a reply of

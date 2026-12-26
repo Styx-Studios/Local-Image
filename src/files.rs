@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 // What the errors say when it is not the system that speaks. The interface shows them through `i18n::tr_text`.
-pub const IN_USE: &str = "another program is using the file, and it was left as it was";
+pub const NOT_REPLACED: &str = "the file is in use by another program, or there is no permission to write here; it was left as it was";
 pub const READ_ONLY: &str = "the file is read-only";
 pub const SETTINGS_BUSY: &str = "another window is writing the settings";
 
@@ -48,11 +48,11 @@ fn rename(from: &Path, to: &Path, mut wait: impl FnMut(Duration)) -> Result<()> 
             done => return done,
         }
     }
-    fs::rename(from, to).map_err(|e| if is_held(&e, to) { Error::new(ErrorKind::ResourceBusy, IN_USE) } else { e })
+    fs::rename(from, to).map_err(|e| if is_held(&e, to) { Error::new(ErrorKind::PermissionDenied, NOT_REPLACED) } else { e })
 }
 
-/// Whether Windows says that a file is open elsewhere: access denied, or a sharing violation. (Over a folder the
-/// access is denied as well, and waiting changes nothing.)
+/// Whether this may be a file open elsewhere: Windows says access denied, as it does without the permission to write,
+/// or a sharing violation. (Over a folder the access is denied as well, and waiting changes nothing.)
 fn is_held(e: &Error, to: &Path) -> bool {
     const ERROR_SHARING_VIOLATION: i32 = 32;
     cfg!(windows) && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) && !to.is_dir()
@@ -113,7 +113,7 @@ mod tests {
 
         let held = hold();
         let refused = replace(&file, |to| fs::write(to, "new")).unwrap_err();
-        assert_eq!((refused.kind(), refused.to_string().as_str()), (ErrorKind::ResourceBusy, IN_USE));
+        assert_eq!((refused.kind(), refused.to_string().as_str()), (ErrorKind::PermissionDenied, NOT_REPLACED));
         drop(held);
         assert_eq!(fs::read_to_string(&file).unwrap(), "old");
         assert_eq!(names(&folder), ["a.txt"]);
@@ -136,7 +136,7 @@ mod tests {
     fn every_message_is_translated() {
         for code in ["pt-br", "es"] {
             crate::i18n::set_language(code);
-            for text in [IN_USE, READ_ONLY, SETTINGS_BUSY] {
+            for text in [NOT_REPLACED, READ_ONLY, SETTINGS_BUSY] {
                 assert_ne!(crate::i18n::tr_text(text), text, "{code}");
             }
         }

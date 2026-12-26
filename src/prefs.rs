@@ -13,24 +13,20 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::i18n;
 
 /// O que o app lembra entre execuções.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prefs {
     /// `auto` (segue o sistema) ou um código de `i18n::LANGUAGES`. `lang` era o nome no `lab-ui`.
-    #[serde(default = "auto_language", alias = "lang")]
     pub language: String,
     /// `system` (segue o sistema), `light` ou `dark`: os ids de `craft_icons::ThemeMode`.
-    #[serde(default = "default_theme")]
     pub theme: String,
     /// Procurar uma release nova ao abrir o app. Ligada por padrão: a consulta do arranque roda e o prompt do
     /// updater abre se houver release nova. Desligada, a consulta não roda (o "Check for Updates…" das
     /// Configurações continua funcionando).
-    #[serde(default = "default_check_updates")]
     pub check_updates_at_startup: bool,
 }
 
@@ -38,17 +34,9 @@ fn auto_language() -> String {
     i18n::AUTO.to_string()
 }
 
-fn default_check_updates() -> bool {
-    true
-}
-
-fn default_theme() -> String {
-    craft_icons::ThemeMode::System.id().to_string()
-}
-
 impl Default for Prefs {
     fn default() -> Self {
-        Self { language: auto_language(), theme: default_theme(), check_updates_at_startup: default_check_updates() }
+        Self { language: auto_language(), theme: craft_icons::ThemeMode::System.id().to_string(), check_updates_at_startup: true }
     }
 }
 
@@ -70,6 +58,18 @@ impl Prefs {
             Ok(OnDisk::Settings(prefs, _)) => prefs,
             Ok(OnDisk::Nothing | OnDisk::Unreadable) | Err(_) => Self::default(),
         }
+    }
+
+    /// Each choice on its own: one that is missing, or that isn't written as this version writes it, is the default.
+    fn from_fields(settings: &Map<String, Value>) -> Self {
+        let default = Self::default();
+        let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        Self {
+            language: text(settings.get("language").or_else(|| settings.get("lang"))).unwrap_or(default.language),
+            theme: text(settings.get("theme")).unwrap_or(default.theme),
+            check_updates_at_startup: settings.get("check_updates_at_startup").and_then(Value::as_bool).unwrap_or(default.check_updates_at_startup),
+        }
+        .normalized()
     }
 
     /// Os valores antigos no equivalente de hoje.
@@ -97,7 +97,7 @@ enum OnDisk {
     Nothing,
     /// The choices, and all the file has as it has it: also what this version doesn't know.
     Settings(Prefs, Map<String, Value>),
-    /// Something that is not the app's settings.
+    /// Something that is not a JSON object.
     Unreadable,
 }
 
@@ -107,8 +107,8 @@ fn read(path: &Path) -> Result<OnDisk> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(OnDisk::Nothing),
         Err(e) => return Err(e),
     };
-    let Ok(settings) = serde_json::from_slice::<Map<String, Value>>(&bytes) else { return Ok(OnDisk::Unreadable) };
-    Ok(Prefs::deserialize(&settings).map_or(OnDisk::Unreadable, |prefs| OnDisk::Settings(prefs.normalized(), settings)))
+    let settings = serde_json::from_slice::<Map<String, Value>>(&bytes);
+    Ok(settings.map_or(OnDisk::Unreadable, |settings| OnDisk::Settings(Prefs::from_fields(&settings), settings)))
 }
 
 /// How long a save waits for another window that is saving.
@@ -147,9 +147,9 @@ impl Store {
     }
 
     /// Writes the choices of `prefs` that changed in this window; the rest stays as the file has it: what another
-    /// window saved, a field of a newer version, a theme or a language this one doesn't know. A file that can't be understood is copied to `config.unreadable.json` before it is
-    /// written over, and one that can't be read is left alone. After an error everything is still pending: the next
-    /// save tries it again.
+    /// window saved, a field of a newer version, a theme or a language this one doesn't know. A file that can't be
+    /// understood is copied to `config.unreadable.json` before it is written over, and one that can't be read is left
+    /// alone. After an error everything is still pending: the next save tries it again.
     pub fn save(&mut self, prefs: &Prefs) -> Result<()> {
         if !self.is_pending(prefs) {
             return Ok(());
@@ -171,7 +171,7 @@ impl Store {
         for ((name, ours), (_, before)) in prefs.fields().into_iter().zip(self.saved.fields()) {
             if all || ours != before {
                 if name == "language" {
-                    // Its name in the `lab-ui`: a file with both is not understood.
+                    // Its name in the `lab-ui`: the versions up to 0.7.8 don't understand a file with both.
                     settings.remove("lang");
                 }
                 settings.insert(name.into(), ours);
@@ -294,6 +294,32 @@ mod tests {
         assert_eq!(on_disk(), expected);
     }
 
+    /// A choice that a newer version writes as something else is the default here, and spoils none of the others.
+    #[test]
+    fn a_choice_of_another_type_is_the_default_and_is_kept() {
+        let path = scratch("other-type");
+        std::fs::write(&path, r#"{"language":"es","theme":{"day":"sepia"},"check_updates_at_startup":false}"#).expect("a file");
+        let mut prefs = Prefs { check_updates_at_startup: false, ..Prefs::new("es", ThemeMode::System) };
+        assert_eq!(Prefs::load_from(&path), prefs);
+        let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(&path).expect("the file")).expect("JSON");
+        let mut store = Store::open(path.clone());
+        prefs.language = "en".into();
+        store.save(&prefs).expect("saved");
+        assert_eq!(on_disk(), serde_json::json!({"language": "en", "theme": {"day": "sepia"}, "check_updates_at_startup": false}));
+        assert!(!path.with_file_name("config.unreadable.json").exists());
+        prefs.theme = "dark".into();
+        store.save(&prefs).expect("saved");
+        assert_eq!(on_disk()["theme"], "dark");
+    }
+
+    /// With both names of the language in the file, today's counts.
+    #[test]
+    fn the_language_counts_over_its_old_name() {
+        let path = scratch("both-names");
+        std::fs::write(&path, r#"{"lang":"Pt","language":"es","theme":"dark"}"#).expect("a file");
+        assert_eq!(Prefs::load_from(&path), Prefs::new("es", ThemeMode::Dark));
+    }
+
     /// `lang` gives way to `language`, and only when the language changes.
     #[test]
     fn the_old_name_of_the_language_goes_with_the_next_choice() {
@@ -325,7 +351,11 @@ mod tests {
                     scope.spawn(|| {
                         let mut store = Store::open(path.clone());
                         together.wait();
-                        store.save(choice).expect("saved");
+                        // On a slow disk the others may keep the file longer than a save waits.
+                        let deadline = Instant::now() + Duration::from_secs(60);
+                        while let Err(e) = store.save(choice) {
+                            assert!(e.kind() == ErrorKind::TimedOut && Instant::now() < deadline, "{e}");
+                        }
                     });
                 }
             });

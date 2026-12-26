@@ -27,7 +27,7 @@ local-image — Local Image from the command line
 USAGE:
   local-image [--] [FILE]                      open the window, on FILE when it is given (as \"Open with\"
                                                does). After -- everything is a file, also a name that
-                                               begins with --.
+                                               begins with -- or is that of a command.
   local-image --control PORT [--control-token TOKEN] [--automation-read-root DIR]... [--automation-write-root DIR]...
                                                open the window with a loopback control channel on PORT
                                                (127.0.0.1, 1 to 65535), for `mcp --connect PORT`. Every

@@ -255,7 +255,8 @@ fn spawn_job(job: Job, tx: Sender<Done>) {
 /// ever.
 const EXPORT_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// How long the end of the Windows session waits for the exports, out of the 5 seconds the system gives.
+/// How long the end of the Windows session waits for the exports, counted from before the last save, out of the 5
+/// seconds the system gives.
 const EXPORT_GRACE: Duration = Duration::from_secs(2);
 
 /// An export being written.
@@ -492,9 +493,10 @@ impl ImageApp {
         if phase == eframe::SessionEndPhase::Cancelled {
             return;
         }
+        // Before the save, which may itself wait for another window: both are out of the same few seconds.
+        let started = Instant::now();
         self.save_prefs();
         if phase == eframe::SessionEndPhase::Ending {
-            let started = Instant::now();
             for export in std::mem::take(&mut self.exports) {
                 match export.done.recv_timeout(EXPORT_GRACE.saturating_sub(started.elapsed())) {
                     Ok(done) => self.show_export(done),

@@ -54,7 +54,6 @@ image = "0.25.9"
 # (Encode JXL avaliado e vetado: jxl-encoder é AGPL; deny.toml só permite
 # deps permissivas.)
 jxl-image-rs-integration = "0.8"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # EXIF só-leitura do painel de metadados (o export NUNCA copia EXIF)
 kamadak-exif = "0.6"
